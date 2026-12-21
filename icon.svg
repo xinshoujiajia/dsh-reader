@@ -1,0 +1,13 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <!-- DSH Reader: an open book with an AI spark. Original artwork, MIT licensed with this project. -->
+  <path d="M4.25 9.9C7.8 8.7 11.8 9.5 15.4 11.4C13.2 13.1 11.4 15.6 10.6 18.6L4.25 18.6V9.9Z" fill="#1F7A86"/>
+  <path d="M31.75 9.9C28.2 8.7 24.2 9.5 20.6 11.4C22.8 13.1 24.6 15.6 25.4 18.6L31.75 18.6V9.9Z" fill="#1F7A86"/>
+  <path d="M4.9 11.5C8.2 10.5 11.8 11.3 15 13.1V27.1C11.8 25.5 8.2 25.1 4.9 25.8V11.5Z" fill="#F7EEDC" stroke="#175766" strokeWidth="1.2" strokeLinejoin="round"/>
+  <path d="M31.1 11.5C27.8 10.5 24.2 11.3 21 13.1V27.1C24.2 25.5 27.8 25.1 31.1 25.8V11.5Z" fill="#FFF8EA" stroke="#175766" strokeWidth="1.2" strokeLinejoin="round"/>
+  <path d="M18 12.6V27.5" stroke="#175766" strokeWidth="1.6" strokeLinecap="round"/>
+  <path d="M8 15.3C9.7 15.2 11.2 15.7 12.4 16.4M8 18.8C9.6 18.7 11 19.1 12.2 19.8M8 22.2C9.3 22.2 10.5 22.5 11.4 23" stroke="#1F7A86" strokeWidth="1.15" strokeLinecap="round" opacity=".72"/>
+  <path d="M24.1 15.4C25.4 15 26.7 15 28 15.4M24.4 18.7C25.6 18.4 26.8 18.4 28 18.8M25 22.1C25.9 21.9 26.8 21.9 27.6 22.1" stroke="#1F7A86" strokeWidth="1.15" strokeLinecap="round" opacity=".72"/>
+  <path d="M27.45 3.65L28.65 6.55L31.55 7.75L28.65 8.95L27.45 11.85L26.25 8.95L23.35 7.75L26.25 6.55L27.45 3.65Z" fill="#F2A33A" stroke="#FFF3D8" strokeWidth=".8" strokeLinejoin="round"/>
+  <circle cx="22.3" cy="5.4" r="1.1" fill="#68C7C4"/>
+</svg>
+

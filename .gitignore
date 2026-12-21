@@ -1,0 +1,9 @@
+node_modules/
+release/
+.DS_Store
+Thumbs.db
+*.log
+*.tsbuildinfo
+.dsh-reader-data/
+test-results/
+playwright-report/

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Reader · DSH co-reading",
+    "description": "An EPUB and Markdown reader inside DeepSeek Harness: table of contents on the left, paginated reading in the center, and an AI co-reading sidebar on the right. Its chat is bound to a real DSH Session, not a separate API call. Agents can read your progress, table of contents, chapters, pages, and search the full text through the reader_* tools. Select text for a floating toolbar to copy, highlight, or quote an exact position range. Silent mode replies only when you ask; Sync mode sends the current page when you normally turn to the next page, but not when you jump through the contents or to a page number. Books, progress, highlights, and quotes stay in your local DSH data directory. While enabled, every DSH agent can see the current reading context and use the reading tools; disabling the plugin removes its entry and tools and keeps local data."
+  }
+}
+

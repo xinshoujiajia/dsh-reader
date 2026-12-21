@@ -1,0 +1,4 @@
+- insert:
+    - id: reader
+      name: '@dsh-reader/plugin'
+      config: {}
