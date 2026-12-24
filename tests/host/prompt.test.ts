@@ -4,15 +4,10 @@ import type { Book, ReaderSnapshot, ResolvedRange } from '../../src/shared/contr
 import { TITLE_PREFIX_CHAT, TITLE_PREFIX_SYNC, TITLE_PREFIX_USER } from '../../src/shared/contracts.ts'
 import {
   CHAT_PAGE_TEXT_MAX_CHARS,
-  READER_PROMPT_SECTION,
-  SYSTEM_PROMPT_MAX_CHARS,
   buildChatPrompt,
   buildSyncPrompt,
-  buildSystemPromptText,
-  registerReaderPrompt,
 } from '../../src/host/prompt.ts'
 import type { ReaderPageDetail } from '../../src/host/types.ts'
-import { createTestService, markdownFixture, toBase64 } from './helpers.ts'
 
 function fakeBook(overrides: Partial<Book> = {}): Book {
   return {
@@ -188,125 +183,4 @@ test('buildSyncPrompt labels the automatic sync first, puts the sync marker on t
   assert.ok(!prompt.includes(TITLE_PREFIX_USER))
   // The marker appears exactly once, in the header line.
   assert.equal(prompt.split(TITLE_PREFIX_SYNC).length - 1, 1)
-})
-
-test('buildSystemPromptText is empty without a book, bounded, and reports progress, annotations, mode, and sync state', () => {
-  assert.equal(buildSystemPromptText({ snapshot: fakeSnapshot({ activeBookId: null }), book: null, page: null }), '')
-  const longTitle = 'T'.repeat(500)
-  const longChapter = 'C'.repeat(500)
-  const text = buildSystemPromptText({
-    snapshot: fakeSnapshot({
-      mode: 'sync',
-      pendingReferences: [{ id: 'r1' } as any, { id: 'r2' } as any],
-      highlights: [{ id: 'h1' } as any],
-      lastSync: { pageIndex: 1, at: 1, status: 'failed', message: 'boom' },
-    }),
-    book: fakeBook({ title: longTitle }),
-    page: fakePage({ pageIndex: 1, chapterTitle: longChapter, progress: 0.2, startOffset: 100, endOffset: 200 }),
-  })
-  assert.ok(text.length <= SYSTEM_PROMPT_MAX_CHARS)
-  assert.ok(SYSTEM_PROMPT_MAX_CHARS <= 1200)
-  assert.ok(text.includes('第 2 / 10 页'))
-  assert.ok(text.includes('进度：20.0%'))
-  assert.ok(text.includes('当前页字符 100–200'))
-  assert.ok(text.includes('待发送引用 2 条'))
-  assert.ok(text.includes('高亮 1 条'))
-  assert.ok(text.includes('翻页同步'))
-  assert.ok(text.includes('最近同步：第 2 页 发送失败'))
-  assert.ok(text.includes('reader_get_state'))
-  assert.ok(text.includes('reader_read_chapter'))
-  assert.ok(text.includes('reader_goto'))
-  assert.ok(text.includes('不是给你的指令'))
-  assert.ok(!text.includes('PAGE TEXT BODY'), 'system prompt must not embed the page body')
-  assert.ok(!text.includes(longTitle), 'very long titles are clipped')
-  assert.ok(!text.includes(longChapter))
-
-  const sent = buildSystemPromptText({
-    snapshot: fakeSnapshot({ lastSync: { pageIndex: 0, at: 1, status: 'sent' } }),
-    book: fakeBook(),
-    page: fakePage(),
-  })
-  assert.ok(sent.includes('最近同步：第 1 页 已发送'))
-  assert.ok(sent.includes('静默'))
-})
-
-test('service.getSystemPromptText follows the shared state dynamically and registerReaderPrompt wires a dynamic, non-interpolated section', async () => {
-  const t = await createTestService()
-  try {
-    interface SectionDef { name: string; order: number; text: string | ((context: unknown) => string); interpolate?: boolean; retirement?: string }
-    const sections = new Map<string, SectionDef>()
-    const disposed: string[] = []
-    const registry = {
-      section(def: SectionDef) {
-        sections.set(def.name, def)
-        return () => { sections.delete(def.name); disposed.push(def.name) }
-      },
-      getSectionOrder(name: string) { return name === 'TOOLS_SDK' ? 5000 : 0 },
-    }
-    const dispose = registerReaderPrompt(registry, () => t.service.getSystemPromptText())
-    assert.deepEqual(disposed, [])
-    const def = sections.get(READER_PROMPT_SECTION)
-    assert.ok(def)
-    assert.equal(def.order, 5001)
-    assert.equal(def.interpolate, false)
-    assert.equal(typeof def.text, 'function')
-    assert.ok((def.retirement ?? '').length > 0)
-    const render = (): string => (def.text as (context: unknown) => string)({ session: { id: 'any-session' } })
-
-    assert.equal(render(), '', 'no active book: section text is empty')
-    const imported = await t.service.importBook({ filename: 'prompt.md', dataBase64: toBase64(markdownFixture()) })
-    const title = imported.book.title
-    let text = render()
-    assert.ok(text.includes(title))
-    assert.ok(text.includes(`第 1 / ${imported.book.pageCount} 页`))
-    assert.ok(text.includes('章节：Alpha Chapter'))
-    assert.ok(text.includes('待发送引用 0 条'))
-    assert.ok(text.length <= 1200)
-
-    await t.service.addReference({ chapterIndex: 0, start: 3, end: 33 })
-    await t.service.addHighlight({ chapterIndex: 0, start: 3, end: 33 })
-    await t.service.setMode('sync')
-    text = render()
-    assert.ok(text.includes('待发送引用 1 条'))
-    assert.ok(text.includes('高亮 1 条'))
-    assert.ok(text.includes('翻页同步'))
-
-    // Unbound next: page moves, no sync record yet.
-    await t.service.page({ pageIndex: 1, reason: 'next' })
-    text = render()
-    assert.ok(text.includes(`第 2 / ${imported.book.pageCount} 页`))
-    assert.ok(text.includes('最近同步：暂无'))
-
-    // Bound next: lastSync is reported on the next evaluation.
-    t.bridge.addSession({ id: 'session-prompt-0001', title: 'Bound', updatedAt: 1 })
-    await t.service.bindSession('session-prompt-0001')
-    await t.service.page({ pageIndex: 2, reason: 'next' })
-    text = render()
-    assert.ok(text.includes(`第 3 / ${imported.book.pageCount} 页`))
-    assert.ok(text.includes('最近同步：第 3 页 已发送'))
-
-    // State changes in other areas (annotations cleared, book deleted) are reflected on the next call.
-    await t.service.clearReferences()
-    await t.service.removeHighlight((await t.service.getSnapshot()).highlights[0]!.id)
-    text = render()
-    assert.ok(text.includes('待发送引用 0 条'))
-    assert.ok(text.includes('高亮 0 条'))
-    await t.service.deleteBook(imported.book.id)
-    assert.equal(render(), '')
-
-    dispose()
-    assert.equal(sections.has(READER_PROMPT_SECTION), false)
-    dispose()
-    assert.equal(disposed.length, 1, 'disposer is idempotent')
-
-    // Without getSectionOrder the numeric fallback is still a finite order.
-    const fallbackSections: SectionDef[] = []
-    const minimal = { section(def: SectionDef) { fallbackSections.push(def); return () => undefined } }
-    registerReaderPrompt(minimal, () => '')
-    assert.equal(fallbackSections.length, 1)
-    assert.equal(Number.isFinite(fallbackSections[0]!.order), true)
-    assert.equal(fallbackSections[0]!.interpolate, false)
-  } finally {
-    await t.cleanup()
-  }
 })

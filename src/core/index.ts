@@ -6,7 +6,9 @@
  * Public API (see also src/shared/contracts.ts):
  *   ReaderError
  *   createMarkdownBook(input, options?)
+ *   createMarkdownBookWithAssets(input, options?)
  *   createEpubBook(input, options?)
+ *   createEpubBookWithAssets(input, options?)
  *   paginateChapters(chapters, options?)
  *   assignPageIndexesToToc(toc, pages)
  *   summarizeBook(book)
@@ -21,13 +23,27 @@
 export type {
   BlockType,
   Book,
+  BookAsset,
   BookFormat,
   BookSummary,
   Chapter,
   ChapterBlock,
+  ImageSpec,
+  InlineImage,
+  InlineMark,
+  InlineMath,
+  InlineNode,
+  InlineText,
+  ListSpec,
+  MathSpec,
+  MathTreeChild,
+  MathTreeNode,
   Page,
   PageSegment,
+  PdfMetadata,
+  PdfOutlineEntry,
   ResolvedRange,
+  TableSpec,
   TextRange,
   TocEntry,
 } from '../shared/contracts.ts'
@@ -35,11 +51,13 @@ export type {
 export { ReaderError } from './errors.ts'
 export type { ReaderErrorCode } from './errors.ts'
 
-export { createMarkdownBook } from './markdown.ts'
+export { createMarkdownBook, createMarkdownBookWithAssets } from './markdown.ts'
 export type { MarkdownBookInput } from './markdown.ts'
 
-export { createEpubBook } from './epub.ts'
-export type { EpubBookInput } from './epub.ts'
+export { createEpubBook, createEpubBookWithAssets } from './epub.ts'
+export type { EpubBookInput, ImageResolution } from './epub.ts'
+
+export type { ExtractedAsset } from './assets.ts'
 
 export type { CreateBookOptions } from './assemble.ts'
 

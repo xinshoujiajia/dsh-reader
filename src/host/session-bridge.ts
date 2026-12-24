@@ -10,7 +10,25 @@
  */
 import { mkdir } from 'node:fs/promises'
 import { randomUUID as nodeRandomUUID } from 'node:crypto'
-import type { ChatMessage, ChatSessionSummary, ChatSnapshot } from '../shared/contracts.ts'
+import type { ChatMessage, ChatSessionSummary, ChatSnapshot, PdfPageImage } from '../shared/contracts.ts'
+
+/** Clear user-facing copy when the bound DSH model cannot accept image input. */
+export const IMAGE_UNSUPPORTED_MESSAGE =
+  '当前绑定会话的模型不支持图片输入，请先在 DSH 中切换到支持图片的模型。'
+
+/**
+ * Distinct prompt failure carrying a stable bridge error code, so the service
+ * can surface image-specific errors without parsing localized messages.
+ */
+export class SessionPromptError extends Error {
+  readonly code: string
+
+  constructor(code: string, message: string) {
+    super(message)
+    this.name = 'SessionPromptError'
+    this.code = code
+  }
+}
 
 /** Minimal structural view of DSH's `SessionController` used by this bridge. */
 export interface SessionControllerLike {
@@ -32,8 +50,11 @@ export interface SessionBridge {
   hasSession(sessionId: string): Promise<boolean>
   /** Passive read of one session log; never starts a turn for a cold session. */
   readChat(sessionId: string): Promise<ChatSnapshot>
-  /** Submit a user prompt (`mode: 'queue'`) to a real session and resolve once accepted. */
-  sendPrompt(sessionId: string, text: string): Promise<void>
+  /**
+   * Submit a user prompt (`mode: 'queue'`) to a real session and resolve once accepted.
+   * When `image` is present it becomes the second content part (`type: 'image'`) after the text.
+   */
+  sendPrompt(sessionId: string, text: string, image?: PdfPageImage): Promise<void>
   /** Cancel the active turn of a live running session. */
   cancel(sessionId: string): Promise<boolean>
   isRunning(sessionId: string): Promise<boolean>
@@ -68,6 +89,84 @@ export function describeError(error: unknown): string {
 export function clipText(text: string, max: number): string {
   if (max <= 0) return ''
   return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`
+}
+
+interface PromptErrorParts {
+  codes: string[]
+  texts: string[]
+}
+
+/** Flatten a DSH prompt failure (Error, record, or nested cause/data) into searchable strings. */
+function promptErrorParts(error: unknown): PromptErrorParts {
+  const codes: string[] = []
+  const texts: string[] = []
+  const seen = new Set<unknown>()
+  const visit = (value: unknown, depth: number): void => {
+    if (value === null || value === undefined || depth > 4) return
+    if (typeof value === 'string') {
+      texts.push(value)
+      return
+    }
+    if (typeof value !== 'object') return
+    if (seen.has(value)) return
+    seen.add(value)
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, depth + 1)
+      return
+    }
+    if (value instanceof Error) {
+      texts.push(value.message, value.name)
+      // `cause` from `new Error(msg, { cause })` is non-enumerable; inspect common extras explicitly.
+      const extra = value as unknown as Record<string, unknown>
+      for (const key of ['code', 'reason']) {
+        if (typeof extra[key] === 'string') codes.push(extra[key] as string)
+      }
+      for (const key of ['cause', 'data', 'details', 'detail', 'errors', 'error']) {
+        const nested = extra[key]
+        if (typeof nested === 'object' && nested !== null) visit(nested, depth + 1)
+      }
+    }
+    const record = value as Record<string, unknown>
+    for (const key of Object.keys(record)) {
+      if (key === 'stack') continue
+      const item = record[key]
+      if (typeof item === 'string') {
+        if (key === 'code' || key === 'reason' || key === 'type' || key === 'kind') codes.push(item)
+        else texts.push(item)
+      } else if (typeof item === 'object' && item !== null) {
+        visit(item, depth + 1)
+      }
+    }
+  }
+  visit(error, 0)
+  return { codes, texts }
+}
+
+const IMAGE_UNSUPPORTED_PATTERN = /MODEL_DOES_NOT_SUPPORT_IMAGES|model[-_/ ]?does[-_/ ]?not[-_/ ]?support[-_/ ]?images?|does not support image|doesn't support image|not support image|images? (?:are|is) not supported|images?[^\n]{0,60}(?:unsupported|not supported)|模型不支持图片|不支持图片输入/i
+const ATTACHMENT_INVALID_PATTERN = /session\/attachment-invalid|attachment-invalid/i
+
+/** True when a DSH prompt failure says the bound model cannot accept images. */
+export function isImageUnsupportedPromptError(error: unknown): boolean {
+  const { codes, texts } = promptErrorParts(error)
+  return IMAGE_UNSUPPORTED_PATTERN.test([...codes, ...texts].join('\n'))
+}
+
+/**
+ * Convert a DSH `sessionController.prompt` failure into a readable error.
+ * Image-specific rejections become stable bridge codes with clear Chinese copy;
+ * every other failure keeps its original code/message detail.
+ */
+export function mapPromptError(error: unknown, hasImage: boolean): Error {
+  if (hasImage) {
+    if (isImageUnsupportedPromptError(error)) {
+      return new SessionPromptError('image-unsupported', IMAGE_UNSUPPORTED_MESSAGE)
+    }
+    const { codes, texts } = promptErrorParts(error)
+    if (ATTACHMENT_INVALID_PATTERN.test([...codes, ...texts].join('\n'))) {
+      return new SessionPromptError('attachment-invalid', `页面图片附件被 DSH 拒绝：${describeError(error)}`)
+    }
+  }
+  return new Error(describeError(error))
 }
 
 function finiteNumber(value: unknown, fallback = 0): number {
@@ -367,21 +466,30 @@ export class DshSessionBridge implements SessionBridge {
     }
   }
 
-  async sendPrompt(sessionId: string, text: string): Promise<void> {
+  async sendPrompt(sessionId: string, text: string, image?: PdfPageImage): Promise<void> {
     if (typeof this.controller.prompt !== 'function') {
       throw new Error('当前 DSH 版本不提供 sessionController.prompt')
     }
     const requestId = `reader-${this.uuid()}`
+    const content: Array<Record<string, unknown>> = [{ type: 'text', text }]
+    if (image !== undefined) {
+      content.push({
+        type: 'image',
+        mediaType: image.mediaType,
+        data: image.data,
+        ...(image.name === undefined ? {} : { name: image.name }),
+      })
+    }
     let result: unknown
     try {
       result = await this.controller.prompt({
         requestId,
         sessionId,
         mode: 'queue',
-        content: [{ type: 'text', text }],
+        content,
       }, this.timeout(this.promptTimeoutMs))
     } catch (cause) {
-      throw new Error(describeError(cause))
+      throw mapPromptError(cause, image !== undefined)
     }
     if (!isRecord(result) || result.accepted !== true) {
       throw new Error('会话未接受该消息')

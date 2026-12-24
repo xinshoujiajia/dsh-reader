@@ -49,14 +49,14 @@ export interface ChatSidebarProps {
   sessions: readonly ChatSessionSummary[]
   sessionsLoading: boolean
   hasBook: boolean
+  /** True while a fixed-layout PDF is the active book (page images replace text context). */
+  pdf?: boolean
   modeBusy: boolean
   bindBusy: boolean
   creating: boolean
   sending: boolean
   cancelling: boolean
   refsBusy: boolean
-  /** Incremented by the reader after a quote succeeds, so the composer takes focus and the drawer opens. */
-  focusSignal: number
   onRefreshSessions: (manual: boolean) => void
   onBind: (sessionId: string | null) => void
   onCreateSession: () => void
@@ -71,8 +71,8 @@ export interface ChatSidebarProps {
 
 export function ChatSidebar(props: ChatSidebarProps): React.ReactElement {
   const {
-    t, open, snapshot, chat, sessions, sessionsLoading, hasBook,
-    modeBusy, bindBusy, creating, sending, cancelling, refsBusy, focusSignal,
+    t, open, snapshot, chat, sessions, sessionsLoading, hasBook, pdf = false,
+    modeBusy, bindBusy, creating, sending, cancelling, refsBusy,
     onRefreshSessions, onBind, onCreateSession, onOpenInDsh, onSetMode,
     onSend, onCancel, onRemoveReference, onClearReferences, onCloseDrawer,
   } = props
@@ -84,14 +84,6 @@ export function ChatSidebar(props: ChatSidebarProps): React.ReactElement {
   const submittingRef = React.useRef(false)
   const textValueRef = React.useRef(text)
   textValueRef.current = text
-
-  // After "Quote", move keyboard focus to the composer: Space/PageDown then type instead of turning the page.
-  React.useEffect(() => {
-    if (focusSignal <= 0) return
-    const el = taRef.current
-    if (!el) return
-    try { el.focus({ preventScroll: false }) } catch { el.focus() }
-  }, [focusSignal])
 
   // Auto-grow the composer between one and five lines.
   React.useLayoutEffect(() => {
@@ -389,6 +381,7 @@ export function ChatSidebar(props: ChatSidebarProps): React.ReactElement {
           </div>
         </div>
         <p className="dshr-composer-hint">{t('composer.hint')}</p>
+        {pdf && hasBook ? <p className="dshr-composer-hint dshr-composer-pdf-hint">{t('composer.pdfHint')}</p> : null}
       </footer>
     </aside>
   )

@@ -30,20 +30,30 @@ const ALLOWED_DSW_TOKENS = new Set([
 const OWN_TOKENS = new Set([
   '--dshr-ui', '--dshr-serif', '--dshr-mono', '--dshr-ease',
   '--dshr-shadow-1', '--dshr-shadow-2', '--dshr-shadow-3', '--dshr-arrow-x',
+  '--dshr-hl-yellow', '--dshr-hl-green', '--dshr-hl-blue', '--dshr-hl-pink', '--dshr-hl-purple',
+  '--dshr-hl-swatch-ink',
 ])
 
 test('CSS has no hard-coded hex, hsl, named or non-black rgb colors', () => {
-  assert.deepEqual(cssCode.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [], [], 'hex colors are forbidden')
-  const rgbMatches = [...cssCode.matchAll(/rgba?\(([^)]*)\)/g)]
+  // The five preset highlighter colors (plus their dark swatch checkmark) are the only
+  // literals allowed: they must stay recognizably yellow/green/blue/pink/purple in both
+  // DSH themes. Every UI color still comes from the theme tokens below.
+  const paletteDeclaration = /--dshr-hl-(?:yellow|green|blue|pink|purple|swatch-ink):\s*#[0-9a-fA-F]{6};/g
+  const paletteMatches = cssCode.match(paletteDeclaration) ?? []
+  assert.equal(paletteMatches.length, 6, 'expected exactly the six highlighter palette literals')
+  const themeCss = cssCode.replace(paletteDeclaration, '')
+  assert.deepEqual(themeCss.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [], [], 'hex colors outside the highlighter palette are forbidden')
+  const rgbMatches = [...themeCss.matchAll(/rgba?\(([^)]*)\)/g)]
   assert.ok(rgbMatches.length > 0, 'expected the few allowed black shadows')
   for (const match of rgbMatches) {
     assert.match(match[1].trim(), /^0\s*,\s*0\s*,\s*0\s*,\s*(?:0?\.\d+|0|1)$/, `only rgba(0,0,0,…) shadows are allowed, found ${match[0]}`)
   }
-  assert.equal(/\bhsla?\(/.test(cssCode), false, 'hsl colors are forbidden')
-  assert.equal(/\b(?:oklch|oklab|lab|lch)\(/.test(cssCode), false)
-  assert.equal(/(?<![-\w])color\(/.test(cssCode), false, 'raw color() functions are forbidden')
-  // A trailing hyphen is excluded so CSS keywords such as `white-space` are not mistaken for colors.
-  const named = cssCode.match(/\b(?:white|black|red|blue|green|gray|grey|orange|yellow|purple|pink|silver|navy|teal|maroon|olive|lime|aqua|fuchsia|crimson|gold|brown)\b(?!-)/g) ?? []
+  assert.equal(/\bhsla?\(/.test(themeCss), false, 'hsl colors are forbidden')
+  assert.equal(/\b(?:oklch|oklab|lab|lch)\(/.test(themeCss), false)
+  assert.equal(/(?<![-\w])color\(/.test(themeCss), false, 'raw color() functions are forbidden')
+  // Exclude hyphens on both sides so CSS keywords (`white-space`) and our own class/modifier
+  // names (`.dshr-hl--yellow`, `.dshr-hl-swatch--blue`) are not mistaken for literal colors.
+  const named = themeCss.match(/(?<![-\w])(?:white|black|red|blue|green|gray|grey|orange|yellow|purple|pink|silver|navy|teal|maroon|olive|lime|aqua|fuchsia|crimson|gold|brown)(?![-\w])/g) ?? []
   assert.deepEqual(named, [], `named colors are forbidden: ${named.join(', ')}`)
 })
 
@@ -121,11 +131,25 @@ test('client source uses only React and relative imports, no DSH runtime modules
     const source = stripComments(readFileSync(path.join(clientDir, file), 'utf8'))
     for (const match of source.matchAll(/(?:^|\n)\s*import\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g)) {
       const specifier = match[1]
-      const allowed = specifier === 'react' || specifier.startsWith('./') || specifier.startsWith('../shared/') || specifier.endsWith('.css')
+      // `temml` (MIT) and `pdfjs-dist` (Apache-2.0, browser build + types only) are the
+      // bundled third-party dependencies allowed in client code; esbuild inlines them into
+      // dist/client.js (the PDF.js worker/assets come from the Host's exact asset route)
+      // instead of resolving them from the DSH host at runtime.
+      const allowed = specifier === 'react'
+        || specifier === 'temml'
+        || specifier === 'pdfjs-dist'
+        || specifier.startsWith('pdfjs-dist/')
+        || specifier.startsWith('./')
+        || specifier.startsWith('../shared/')
+        || specifier.endsWith('.css')
       assert.ok(allowed, `${file} has a disallowed import: ${specifier}`)
     }
     for (const match of source.matchAll(/import\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
-      assert.ok(match[1] === 'react' || match[1].startsWith('./'), `${file} has a disallowed dynamic import: ${match[1]}`)
+      const specifier = match[1]
+      const allowed = specifier === 'react'
+        || specifier === 'pdfjs-dist/build/pdf.mjs'
+        || specifier.startsWith('./')
+      assert.ok(allowed, `${file} has a disallowed dynamic import: ${specifier}`)
     }
     assert.equal(source.includes('window.__ModuleLoader__'), false, `${file} must not wrap itself in the DSH loader`)
     assert.equal(/dangerouslySetInnerHTML/.test(source.replace(/\/\*[\s\S]*?\*\//g, '')), false, `${file} must render text safely`)

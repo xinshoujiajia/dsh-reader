@@ -158,6 +158,26 @@ interface Piece {
   heading: boolean
   /** A heading that is short enough to be kept together with the next block. */
   shortHeading: boolean
+  /** Visual budget cost; equals text length for ordinary text and reserves space for rich blocks. */
+  cost: number
+}
+
+function richLayoutCost(block: Chapter['blocks'][number], limit: number): number {
+  const textLength = block.text.length
+  if (block.type === 'image') {
+    const ratio = block.image?.width && block.image?.height ? block.image.height / block.image.width : 0.65
+    const factor = ratio >= 0.85 ? 0.9 : ratio >= 0.5 ? 0.7 : 0.5
+    return Math.max(textLength, Math.min(limit, Math.max(160, Math.round(limit * factor))))
+  }
+  if (block.type === 'math') {
+    const sourceLength = block.math?.source.length ?? textLength
+    return Math.max(textLength, Math.min(limit, Math.max(140, Math.min(Math.round(limit * 0.45), sourceLength * 4))))
+  }
+  if (block.type === 'table') {
+    const rows = block.table?.rows.length ?? 1
+    return Math.max(textLength, Math.min(limit, Math.max(Math.round(limit * 0.5), rows * 80)))
+  }
+  return textLength
 }
 
 function collectChapterPieces(chapter: Chapter, limit: number): { pieces: Piece[]; offsets: number[] } {
@@ -171,6 +191,17 @@ function collectChapterPieces(chapter: Chapter, limit: number): { pieces: Piece[
     const text = typeof block.text === 'string' ? block.text : ''
     offset += text.length + 2
     if (text.length === 0) continue
+    if (block.type === 'image' || block.type === 'math' || block.type === 'table') {
+      pieces.push({
+        blockIndex: bi,
+        start: 0,
+        end: text.length,
+        heading: false,
+        shortHeading: false,
+        cost: richLayoutCost(block, limit),
+      })
+      continue
+    }
     if (text.length <= limit) {
       const heading = block.type === 'heading'
       pieces.push({
@@ -179,11 +210,12 @@ function collectChapterPieces(chapter: Chapter, limit: number): { pieces: Piece[
         end: text.length,
         heading,
         shortHeading: heading && text.length <= Math.floor(limit * 0.3),
+        cost: text.length,
       })
     } else {
       const mode = block.type === 'code' ? 'code' : 'prose'
       for (const part of splitLongText(text, limit, mode)) {
-        pieces.push({ blockIndex: bi, start: part.start, end: part.end, heading: false, shortHeading: false })
+        pieces.push({ blockIndex: bi, start: part.start, end: part.end, heading: false, shortHeading: false, cost: part.end - part.start })
       }
     }
   }
@@ -218,6 +250,7 @@ function paginateChapter(chapter: Chapter, chapterIndex: number, limit: number):
   for (let pi = 0; pi < pieces.length; pi++) {
     let piece = pieces[pi]
     let pieceLen = piece.end - piece.start
+    let pieceCost = piece.cost
     // A page holding only headings should not be left almost empty when the
     // next block is a long paragraph: trim that block's first piece so its
     // opening lines can share the page with the heading. The remainder keeps
@@ -228,7 +261,8 @@ function paginateChapter(chapter: Chapter, chapterIndex: number, limit: number):
       const block = blocks[piece.blockIndex]
       const blockType = block?.type ?? 'paragraph'
       const minUseful = Math.max(24, Math.floor(limit * 0.3))
-      if (count + gap + pieceLen > limit && block && blockType !== 'heading' && remainingBudget >= minUseful && pieceLen > remainingBudget) {
+      const specialBlock = blockType === 'image' || blockType === 'math' || blockType === 'table'
+      if (!specialBlock && count + gap + pieceCost > limit && block && blockType !== 'heading' && remainingBudget >= minUseful && pieceLen > remainingBudget) {
         const mode = blockType === 'code' ? 'code' : 'prose'
         const subText = block.text.slice(piece.start, piece.end)
         const probe = splitLongText(subText, remainingBudget, mode)
@@ -247,21 +281,23 @@ function paginateChapter(chapter: Chapter, chapterIndex: number, limit: number):
             end: absoluteEnd + part.end,
             heading: false,
             shortHeading: false,
+            cost: part.end - part.start,
           }))
           pieces.splice(pi + 1, lastIndexOfBlock - pi, ...tails)
-          piece = { ...piece, end: absoluteEnd, heading: false, shortHeading: false }
+          piece = { ...piece, end: absoluteEnd, heading: false, shortHeading: false, cost: absoluteEnd - piece.start }
           pieceLen = piece.end - piece.start
+          pieceCost = piece.cost
         }
       }
     }
     if (segments.length > 0) {
       const gap = segments[segments.length - 1].blockIndex === piece.blockIndex ? 0 : 2
-      let shouldBreak = count + gap + pieceLen > limit
+      let shouldBreak = count + gap + pieceCost > limit
       if (!shouldBreak && piece.shortHeading && count > limit * 0.5) {
         // Avoid a lonely heading at the bottom of a page when the following
         // block would start on the next page anyway.
         const next = pieces[pi + 1]
-        if (next && next.blockIndex !== piece.blockIndex && !next.heading && count + gap + pieceLen + 2 + (next.end - next.start) > limit) {
+        if (next && next.blockIndex !== piece.blockIndex && !next.heading && count + gap + pieceCost + 2 + next.cost > limit) {
           shouldBreak = true
         }
       }
@@ -271,10 +307,10 @@ function paginateChapter(chapter: Chapter, chapterIndex: number, limit: number):
     const previous = segments.length > 0 ? segments[segments.length - 1] : undefined
     if (!previous) {
       pageStart = chapterOffset
-      count = pieceLen
+      count = pieceCost
     } else {
       const gap = previous.blockIndex === piece.blockIndex ? 0 : 2
-      count += gap + pieceLen
+      count += gap + pieceCost
     }
     if (previous && previous.blockIndex === piece.blockIndex && previous.chapterOffset + (previous.end - previous.start) === chapterOffset) {
       // Two contiguous pieces of the same block landed on one page (possible

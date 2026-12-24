@@ -1,7 +1,7 @@
 // Build the DSH Reader Host and Client bundles with esbuild.
 // Usage: node scripts/build.mjs [host|client|all]
 import { build } from 'esbuild'
-import { mkdir, readFile, writeFile, stat } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, readdir, rm, writeFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -28,6 +28,10 @@ async function buildHost() {
     target: 'node22',
     minify,
     legalComments: 'none',
+    // pdfjs-dist is a runtime dependency (Node metadata parsing); keep it
+    // external so its Node build is resolved from node_modules at runtime and
+    // no browser bundle is pulled into the Host bundle.
+    external: ['pdfjs-dist', 'pdfjs-dist/*'],
     logLevel: 'warning',
     banner: {
       js: "import { createRequire as __dshReaderCreateRequire } from 'node:module'; const require = __dshReaderCreateRequire(import.meta.url);",
@@ -93,9 +97,66 @@ async function buildClient() {
   console.log(`[build] client dist/client.js ${(Buffer.byteLength(wrapped) / 1024).toFixed(1)} KiB`)
 }
 
+// Copy only the PDF.js browser runtime assets needed by the reader UI.
+// The main pdf.mjs code is bundled into dist/client.js; this directory holds
+// the worker, CMap, standard-font and WASM assets served by the Host
+// `/api/reader.pdfjs?path=...` route.
+async function copyPdfjsAssets() {
+  const pdfjsRoot = path.join(root, 'node_modules', 'pdfjs-dist')
+  const outDir = path.join(dist, 'pdfjs')
+  await rm(outDir, { recursive: true, force: true })
+  await mkdir(outDir, { recursive: true })
+  let workerSize = 0
+  try {
+    const workerSource = path.join(pdfjsRoot, 'build', 'pdf.worker.min.mjs')
+    await copyFile(workerSource, path.join(outDir, 'worker.mjs'))
+    workerSize = (await stat(path.join(outDir, 'worker.mjs'))).size
+  } catch (error) {
+    throw new Error(`pdfjs-dist worker is missing (run pnpm install): ${error?.message || error}`)
+  }
+  const copyMatching = async (subdir, pattern) => {
+    const sourceDir = path.join(pdfjsRoot, subdir)
+    const targetDir = path.join(outDir, subdir)
+    let files
+    try {
+      files = await readdir(sourceDir)
+    } catch (error) {
+      if (error?.code === 'ENOENT') return { count: 0, bytes: 0 }
+      throw error
+    }
+    let count = 0
+    let bytes = 0
+    for (const name of files) {
+      if (!pattern.test(name)) continue
+      const source = path.join(sourceDir, name)
+      const info = await stat(source)
+      if (!info.isFile()) continue
+      await mkdir(targetDir, { recursive: true })
+      await copyFile(source, path.join(targetDir, name))
+      count += 1
+      bytes += info.size
+    }
+    return { count, bytes }
+  }
+  const cmaps = await copyMatching('cmaps', /\.bcmap$/i)
+  const fonts = await copyMatching('standard_fonts', /\.(pfb|ttf|otf|ttc)$/i)
+  const wasm = await copyMatching('wasm', /\.(wasm|js)$/i)
+  for (const [label, result] of [['cmaps', cmaps], ['standard_fonts', fonts], ['wasm', wasm]]) {
+    if (result.count === 0) throw new Error(`pdfjs-dist ${label} assets are missing (run pnpm install)`)
+  }
+  const total = workerSize + cmaps.bytes + fonts.bytes + wasm.bytes
+  console.log(
+    `[build] pdfjs  dist/pdfjs/ worker.mjs ${(workerSize / 1024).toFixed(1)} KiB, `
+    + `${cmaps.count} cmaps (${(cmaps.bytes / 1024).toFixed(1)} KiB), `
+    + `${fonts.count} fonts (${(fonts.bytes / 1024).toFixed(1)} KiB), `
+    + `${wasm.count} wasm/js (${(wasm.bytes / 1024).toFixed(1)} KiB), total ${(total / 1024).toFixed(1)} KiB`,
+  )
+}
+
 try {
   if (what === 'all' || what === 'host') await buildHost()
   if (what === 'all' || what === 'client') await buildClient()
+  await copyPdfjsAssets()
 } catch (error) {
   console.error(error?.message || error)
   process.exitCode = 1

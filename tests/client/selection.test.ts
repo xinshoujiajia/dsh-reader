@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import type { ChapterBlock, Page, PageSegment, ReadingReference } from '../../src/shared/contracts'
 import {
   collectMarkRanges,
+  mapChapterOffsetsToRange,
+  mapLeafPointToChapterOffset,
   mapSelectionToRange,
   pageRenderedLength,
   positionFloatingToolbar,
@@ -386,8 +388,8 @@ test('collectMarkRanges keeps only matching chapter/kind ranges and clamps negat
   ]
   const marks = collectMarkRanges(0, highlights, quotes)
   assert.deepEqual(marks, [
-    { start: 5, end: 9, kind: 'highlight' },
-    { start: 0, end: 2, kind: 'highlight' },
+    { start: 5, end: 9, kind: 'highlight', id: 'highlight-0-5-9', color: 'yellow' },
+    { start: 0, end: 2, kind: 'highlight', id: 'highlight-0--3-2', color: 'yellow' },
     { start: 7, end: 12, kind: 'quote' },
   ])
 })
@@ -405,6 +407,48 @@ test('collectMarkRanges + sliceSegmentText: a highlighter never leaks into anoth
     ['67', false, true],
     ['89', false, false],
   ])
+})
+
+test('collectMarkRanges preserves highlight ids and colors; slices carry them for click-to-edit', () => {
+  const green = { ...ref(0, 10, 15, 'highlight'), id: 'hl-green', color: 'green' as const }
+  const marks = collectMarkRanges(0, [green], [])
+  assert.deepEqual(marks, [{ start: 10, end: 15, kind: 'highlight', id: 'hl-green', color: 'green' }])
+  const slices = sliceSegmentText('The quick brown fox jumps over the lazy dog.', 4, 19, marks)
+  assert.deepEqual(slices.map(s => s.text), ['quick ', 'brown', ' fox'])
+  const hit = slices.find(s => s.highlight)
+  assert.equal(hit?.highlightId, 'hl-green')
+  assert.equal(hit?.highlightColor, 'green')
+  assert.equal(slices.filter(s => !s.highlight).every(s => s.highlightId === undefined && s.highlightColor === undefined), true)
+})
+
+test('overlapping highlights: the newest range owns the overlap and different colors never merge', () => {
+  const marks: MarkRange[] = [
+    { start: 2, end: 8, kind: 'highlight', id: 'old', color: 'yellow' },
+    { start: 5, end: 11, kind: 'highlight', id: 'new', color: 'purple' },
+  ]
+  const slices = sliceSegmentText('0123456789abcd', 0, 14, marks)
+  assert.deepEqual(slices.map(s => s.text), ['01', '234', '56789a', 'bcd'])
+  assert.deepEqual(slices.map(s => [s.highlight, s.highlightId ?? null, s.highlightColor ?? null]), [
+    [false, null, null],
+    [true, 'old', 'yellow'],
+    [true, 'new', 'purple'],
+    [false, null, null],
+  ])
+  assert.equal(slices.map(s => s.text).join(''), '0123456789abcd')
+})
+
+test('chapter marks keep id and color through block-coordinate conversion', () => {
+  const marks: MarkRange[] = [
+    { start: 125, end: 132, kind: 'highlight', id: 'hl-1', color: 'pink' },
+    { start: 140, end: 144, kind: 'quote' },
+  ]
+  const segment: PageSegment = { blockIndex: 2, start: 5, end: 15, chapterOffset: 120 }
+  assert.deepEqual(toBlockRanges(segment, marks), [
+    { start: 10, end: 17, kind: 'highlight', id: 'hl-1', color: 'pink' },
+    { start: 25, end: 29, kind: 'quote' },
+  ])
+  const slices = slicesForSegmentFromChapter('0123456789abcdefghij', segment, marks)
+  assert.deepEqual(slices.filter(s => s.highlight).map(s => [s.text, s.highlightId, s.highlightColor]), [['abcde', 'hl-1', 'pink']])
 })
 
 test('toTextRange converts the mapped selection into the RPC range shape', () => {
@@ -453,4 +497,42 @@ test('positionFloatingToolbar chooses below near the bottom and still stays insi
   assert.equal(shorter.left, 8)
   assert.equal(shorter.top, 8)
   assert.ok(shorter.arrowX >= 16 && shorter.arrowX <= 236)
+})
+
+test('mapLeafPointToChapterOffset maps leaf-local UTF-16 offsets into chapter coordinates', () => {
+  const leaf = { start: 100, end: 106, atomic: false }
+  assert.equal(mapLeafPointToChapterOffset(leaf, 0), 100)
+  assert.equal(mapLeafPointToChapterOffset(leaf, 3), 103)
+  assert.equal(mapLeafPointToChapterOffset(leaf, 6), 106)
+  // Out-of-leaf offsets clamp to the leaf bounds instead of leaking into neighbouring text.
+  assert.equal(mapLeafPointToChapterOffset(leaf, 99), 106)
+  assert.equal(mapLeafPointToChapterOffset(leaf, -5), 100)
+  // Non-finite offsets fall back to the boundary edge.
+  assert.equal(mapLeafPointToChapterOffset(leaf, Number.NaN, 'start'), 100)
+  assert.equal(mapLeafPointToChapterOffset(leaf, Number.POSITIVE_INFINITY, 'end'), 106)
+  // Astral characters count as two UTF-16 code units, like Range.toString().length.
+  const astral = { start: 10, end: 12, atomic: false }
+  assert.equal(mapLeafPointToChapterOffset(astral, '😀'.length), 12)
+})
+
+test('mapLeafPointToChapterOffset treats atomic leaves as unsplittable units', () => {
+  const atom = { start: 40, end: 47, atomic: true }
+  assert.equal(mapLeafPointToChapterOffset(atom, 0, 'start'), 40)
+  assert.equal(mapLeafPointToChapterOffset(atom, 3, 'start'), 40)
+  assert.equal(mapLeafPointToChapterOffset(atom, 0, 'end'), 40)
+  assert.equal(mapLeafPointToChapterOffset(atom, 1, 'end'), 47)
+  assert.equal(mapLeafPointToChapterOffset(atom, 99, 'end'), 47)
+})
+
+test('mapChapterOffsetsToRange validates, orders and clamps mapped chapter offsets to the page', () => {
+  const page = { chapterIndex: 2, startOffset: 100, endOffset: 140 }
+  assert.deepEqual(mapChapterOffsetsToRange(page, 103, 122), { chapterIndex: 2, start: 103, end: 122 })
+  assert.deepEqual(mapChapterOffsetsToRange(page, 122, 103), { chapterIndex: 2, start: 103, end: 122 })
+  assert.deepEqual(mapChapterOffsetsToRange(page, 12, 999), { chapterIndex: 2, start: 100, end: 140 })
+  assert.deepEqual(mapChapterOffsetsToRange(page, 120, 130, 125), { chapterIndex: 2, start: 120, end: 125 })
+  assert.equal(mapChapterOffsetsToRange(page, 200, 300), null)
+  assert.equal(mapChapterOffsetsToRange(page, 120, 120), null)
+  assert.equal(mapChapterOffsetsToRange(page, Number.NaN, 110), null)
+  assert.equal(mapChapterOffsetsToRange(page, 110, Number.POSITIVE_INFINITY), null)
+  assert.equal(mapChapterOffsetsToRange({ chapterIndex: 0, startOffset: 0, endOffset: 0 }, 0, 0), null)
 })

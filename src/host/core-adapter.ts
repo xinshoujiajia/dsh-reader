@@ -6,8 +6,8 @@
  */
 import {
   ReaderError,
-  createEpubBook,
-  createMarkdownBook,
+  createEpubBookWithAssets,
+  createMarkdownBookWithAssets,
   getChapterView,
   getPageView,
   getToc,
@@ -16,6 +16,9 @@ import {
   searchBook,
   summarizeBook,
 } from '../core/index.ts'
+import type { ExtractedAsset } from '../core/index.ts'
+export { ASSET_ID_PATTERN, normalizeImageMediaType } from '../core/assets.ts'
+export type { ExtractedAsset } from '../core/index.ts'
 import type {
   Book,
   BookFormat,
@@ -66,34 +69,45 @@ export interface ParseBookInput {
   charsPerPage?: number
 }
 
-/** Parse raw import bytes into a complete Book using the core builders. */
-export async function parseBook(input: ParseBookInput): Promise<Book> {
-  let book: Book
+export interface ParsedBook {
+  book: Book
+  /** Binary image assets extracted by the core; `book.assets` holds their metadata. */
+  assets: ExtractedAsset[]
+}
+
+/** Parse raw import bytes into a complete Book plus its extracted image bytes using the rich core builders. */
+export async function parseBook(input: ParseBookInput): Promise<ParsedBook> {
+  if (input.format === 'pdf') {
+    throw new ReaderError('unsupported-format', 'PDF 书籍请通过 PDF 导入接口导入')
+  }
+  let parsed: { book: Book; assets: ExtractedAsset[] }
   const options = { charsPerPage: input.charsPerPage ?? DEFAULT_CHARS_PER_PAGE }
   if (input.format === 'markdown') {
     const markdown = new TextDecoder('utf-8').decode(input.data).replace(/^\uFEFF/, '')
-    book = createMarkdownBook({
+    parsed = createMarkdownBookWithAssets({
       id: input.id,
       sourceName: input.sourceName,
       markdown,
       addedAt: input.addedAt,
     }, options)
   } else {
-    book = await createEpubBook({
+    parsed = await createEpubBookWithAssets({
       id: input.id,
       sourceName: input.sourceName,
       data: input.data,
       addedAt: input.addedAt,
     }, options)
   }
-  if (!book || typeof book !== 'object' || !Array.isArray(book.pages) || !Array.isArray(book.chapters)) {
+  const book = parsed?.book
+  const assets = parsed?.assets
+  if (!book || typeof book !== 'object' || !Array.isArray(book.pages) || !Array.isArray(book.chapters) || !Array.isArray(assets)) {
     throw new ReaderError('parse-error', '阅读核心未返回有效的书籍数据')
   }
   // Keep storage identity consistent with the file names and library summary.
   book.id = input.id
   book.sourceName = input.sourceName
   book.addedAt = input.addedAt
-  return book
+  return { book, assets }
 }
 
 export function summarize(book: Book): BookSummary {
@@ -106,6 +120,10 @@ export function tocOf(book: Book): TocEntry[] {
 }
 
 export function pageCountOf(book: Book): number {
+  if (book.format === 'pdf') {
+    const count = book.pdf?.pageCount
+    return typeof count === 'number' && Number.isSafeInteger(count) && count > 0 ? count : 0
+  }
   return Array.isArray(book.pages) ? book.pages.length : 0
 }
 

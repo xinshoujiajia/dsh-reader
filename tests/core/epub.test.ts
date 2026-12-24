@@ -4,8 +4,16 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import JSZip from 'jszip'
-import { ReaderError, createEpubBook, getPage, resolveLocation, summarizeBook } from '../../src/core/index.ts'
+import {
+  ReaderError,
+  createEpubBook,
+  createEpubBookWithAssets,
+  getPage,
+  resolveLocation,
+  summarizeBook,
+} from '../../src/core/index.ts'
 import type { EpubBookInput } from '../../src/core/index.ts'
+import { READER_LIMITS } from '../../src/shared/contracts.ts'
 import { assertBookInvariants, sumChapterChars } from './helpers/invariants.ts'
 import { buildSimpleEpub, navXhtml, ncxXml, wrapXhtml, zipEpub } from './helpers/epub.ts'
 import type { NavNode } from './helpers/epub.ts'
@@ -490,7 +498,7 @@ describe('createEpubBook — TOC robustness and skipped spine items', () => {
       chapters: [
         { id: 'blank', href: 'text/blank.xhtml', title: '空白扉页', body: '  <div>   </div><script>document.write("EMPTY_DOC_SCRIPT")</script><nav><ol><li><a href="x">EMPTY_DOC_NAV</a></li></ol></nav>' },
         ch1,
-        { id: 'blank2', href: 'text/blank2.xhtml', title: '仅有图片', body: '<div><img src="cover.png" alt="封面"/></div>' },
+        { id: 'blank2', href: 'text/blank2.xhtml', title: '仅有图片', body: '<div><img src="cover.png"/></div>' },
         ch2,
       ],
       navEntries: [
@@ -811,13 +819,349 @@ describe('createEpubBook — malformed input', () => {
   })
 
   it('rejects books whose spine documents contain no readable text', async () => {
-    const empty = { id: 'c1', href: 'text/empty.xhtml', body: ' <script>var a = 1</script><style>p{color:red}</style><nav><ol><li><a href="x">导航</a></li></ol></nav><img src="a.png" alt="图片"/> ' }
+    const empty = { id: 'c1', href: 'text/empty.xhtml', body: ' <script>var a = 1</script><style>p{color:red}</style><nav><ol><li><a href="x">导航</a></li></ol></nav><img src="a.png"/> ' }
     await expectParseError(load(await buildSimpleEpub({ chapters: [empty] })), 'only skipped elements')
     const noBody = { id: 'c1', href: 'text/nobody.xhtml', body: '' }
     await expectParseError(load(await buildSimpleEpub({ chapters: [noBody] })), 'empty body')
     await expectParseError(
-      load(await buildSimpleEpub({ chapters: [{ id: 'c1', href: 'text/img.xhtml', body: '<figure><img src="cover.png" alt="只有图片"/></figure>' }] })),
+      load(await buildSimpleEpub({ chapters: [{ id: 'c1', href: 'text/img.xhtml', body: '<figure><img src="cover.png"/></figure>' }] })),
       'image-only chapter',
     )
+  })
+})
+
+function pngBytes(width: number, height: number): Uint8Array {
+  const bytes = new Uint8Array(33)
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0)
+  const view = new DataView(bytes.buffer)
+  view.setUint32(8, 13)
+  bytes.set([0x49, 0x48, 0x44, 0x52], 12)
+  view.setUint32(16, width)
+  view.setUint32(20, height)
+  bytes.set([8, 6, 0, 0, 0], 24)
+  return bytes
+}
+
+function jpegBytes(width: number, height: number): Uint8Array {
+  const bytes = new Uint8Array(24)
+  bytes.set([0xff, 0xd8, 0xff, 0xc0], 0)
+  const view = new DataView(bytes.buffer)
+  view.setUint16(4, 17)
+  bytes[6] = 8
+  view.setUint16(7, height)
+  view.setUint16(9, width)
+  return bytes
+}
+
+function gifBytes(width: number, height: number): Uint8Array {
+  const bytes = new Uint8Array(13)
+  bytes.set(Buffer.from('GIF89a', 'ascii'), 0)
+  const view = new DataView(bytes.buffer)
+  view.setUint16(6, width, true)
+  view.setUint16(8, height, true)
+  return bytes
+}
+
+function webpBytes(width: number, height: number): Uint8Array {
+  const bytes = new Uint8Array(30)
+  bytes.set(Buffer.from('RIFF', 'ascii'), 0)
+  bytes.set(Buffer.from('WEBP', 'ascii'), 8)
+  bytes.set(Buffer.from('VP8X', 'ascii'), 12)
+  const w = width - 1
+  const h = height - 1
+  bytes[24] = w & 0xff
+  bytes[25] = (w >> 8) & 0xff
+  bytes[26] = (w >> 16) & 0xff
+  bytes[27] = h & 0xff
+  bytes[28] = (h >> 8) & 0xff
+  bytes[29] = (h >> 16) & 0xff
+  return bytes
+}
+
+describe('createEpubBook — rich content: image assets, MathML, tables and inline runs', () => {
+  it('extracts referenced PNG/JPEG/GIF/WebP/SVG assets, dedupes them and backfills dimensions', async () => {
+    const png = pngBytes(320, 200)
+    const jpeg = jpegBytes(640, 480)
+    const gif = gifBytes(3, 2)
+    const webp = webpBytes(100, 50)
+    const svg = new TextEncoder().encode(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80"><rect width="120" height="80" fill="#c33"/></svg>',
+    )
+    const body = `<h1>图片资产</h1>
+      <p><img src="../images/picture.png" alt="一张图" title="风景"/></p>
+      <p>前文 <img src="../images/photo.jpg" alt="照片"/> 后文</p>
+      <figure><img src="inline.png" alt="内嵌图"/></figure>
+      <p><img src="../images/picture.png" alt="再次出现"/></p>
+      <p><img src="data:image/gif;base64,${Buffer.from(gif).toString('base64')}" alt="数据图"/></p>
+      <p><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10"><image xlink:href="../images/vector.svg" alt="向量图" width="10" height="10"/></svg></p>
+      <p><img src="../images/extension-only.webp" alt="扩展名图"/></p>
+      <p>缺失图片前 <img src="../images/missing.png" alt="缺失说明"/> 缺失图片后</p>
+      <p><img src="https://example.com/remote.png" alt="远端图片"/></p>`
+    const bytes = await buildSimpleEpub({
+      title: '富媒体之书',
+      chapters: [{ id: 'c1', href: 'text/ch1.xhtml', title: '图片资产', body }],
+      navEntries: [{ title: '图片资产', href: 'text/ch1.xhtml' }],
+      extraManifest: [
+        { id: 'img-png', href: 'images/picture.png', mediaType: 'image/png' },
+        { id: 'img-jpeg', href: 'images/photo.jpg', mediaType: 'image/jpeg' },
+        // Unsupported manifest media type: the extension decides.
+        { id: 'img-inline', href: 'text/inline.png', mediaType: 'application/octet-stream' },
+        { id: 'img-svg', href: 'images/vector.svg', mediaType: 'image/svg+xml' },
+        // Declared but never referenced: must not be extracted.
+        { id: 'img-unused', href: 'images/unused.png', mediaType: 'image/png' },
+      ],
+      extraFiles: {
+        'OEBPS/images/picture.png': png,
+        'OEBPS/images/photo.jpg': jpeg,
+        'OEBPS/text/inline.png': png,
+        'OEBPS/images/vector.svg': svg,
+        // Not in the manifest: the .webp extension decides.
+        'OEBPS/images/extension-only.webp': webp,
+        'OEBPS/images/unused.png': png,
+      },
+    })
+    const input: EpubBookInput = { id: 'rich-epub', sourceName: 'rich.epub', data: makeBytes(bytes), addedAt: 1700000000000 }
+    const { book, assets } = await createEpubBookWithAssets(input)
+    assert.equal(book.chapters.length, 1)
+    const chapter = book.chapters[0]
+    const expectedMeta = [
+      { id: 'asset-1', mediaType: 'image/png', bytes: png.byteLength, width: 320, height: 200 },
+      { id: 'asset-2', mediaType: 'image/jpeg', bytes: jpeg.byteLength, width: 640, height: 480 },
+      { id: 'asset-3', mediaType: 'image/png', bytes: png.byteLength, width: 320, height: 200 },
+      { id: 'asset-4', mediaType: 'image/gif', bytes: gif.byteLength, width: 3, height: 2 },
+      { id: 'asset-5', mediaType: 'image/svg+xml', bytes: svg.byteLength, width: 120, height: 80 },
+      { id: 'asset-6', mediaType: 'image/webp', bytes: webp.byteLength, width: 100, height: 50 },
+    ]
+    assert.deepEqual(
+      assets.map((asset) => [asset.id, asset.mediaType, asset.width, asset.height, asset.data.byteLength]),
+      [
+        ['asset-1', 'image/png', 320, 200, png.byteLength],
+        ['asset-2', 'image/jpeg', 640, 480, jpeg.byteLength],
+        ['asset-3', 'image/png', 320, 200, png.byteLength],
+        ['asset-4', 'image/gif', 3, 2, gif.byteLength],
+        ['asset-5', 'image/svg+xml', 120, 80, svg.byteLength],
+        ['asset-6', 'image/webp', 100, 50, webp.byteLength],
+      ],
+      'only referenced images become assets, deduped and renumbered in first-reference order',
+    )
+    assert.deepEqual(assets[0].data, png)
+    assert.deepEqual(assets[1].data, jpeg)
+    assert.deepEqual(assets[2].data, png)
+    assert.deepEqual(assets[3].data, gif)
+    assert.deepEqual(assets[4].data, svg)
+    assert.deepEqual(assets[5].data, webp)
+    assert.deepEqual(book.assets, expectedMeta, 'Book.assets holds metadata only (no bytes)')
+    assert.equal(book.assets?.some((asset) => 'data' in asset), false)
+
+    assert.deepEqual(chapter.blocks.map((block) => [block.type, block.text]), [
+      ['heading', '图片资产'],
+      ['image', '一张图'],
+      ['paragraph', '前文 照片 后文'],
+      ['image', '内嵌图'],
+      ['image', '再次出现'],
+      ['image', '数据图'],
+      ['image', '向量图'],
+      ['image', '扩展名图'],
+      ['paragraph', '缺失图片前 缺失说明 缺失图片后'],
+      ['paragraph', '远端图片'],
+    ])
+    // Block-level images carry the resolved asset id, title and intrinsic size.
+    assert.deepEqual(chapter.blocks[1].image, {
+      assetId: 'asset-1',
+      alt: '一张图',
+      title: '风景',
+      width: 320,
+      height: 200,
+    })
+    assert.deepEqual(chapter.blocks[3].image, { assetId: 'asset-3', alt: '内嵌图', width: 320, height: 200 })
+    assert.deepEqual(chapter.blocks[4].image, { assetId: 'asset-1', alt: '再次出现', width: 320, height: 200 })
+    assert.deepEqual(chapter.blocks[5].image, { assetId: 'asset-4', alt: '数据图', width: 3, height: 2 })
+    assert.deepEqual(chapter.blocks[6].image, { assetId: 'asset-5', alt: '向量图', width: 120, height: 80 })
+    assert.deepEqual(chapter.blocks[7].image, { assetId: 'asset-6', alt: '扩展名图', width: 100, height: 50 })
+    // Inline image nodes are backfilled as well.
+    const mixed = chapter.blocks[2]
+    assert.deepEqual(mixed.inline?.map((node) => node.type), ['text', 'image', 'text'])
+    const inlineImage = mixed.inline?.[1]
+    assert.ok(inlineImage && inlineImage.type === 'image')
+    assert.deepEqual(inlineImage.image, { assetId: 'asset-2', alt: '照片', width: 640, height: 480 })
+    assert.equal(inlineImage.text, '照片')
+    assert.deepEqual(mixed.inline?.map((node) => node.text).join(''), mixed.text)
+    // A missing or external image without a usable asset degrades to its alt text.
+    assert.equal(chapter.blocks[8].image, undefined)
+    assert.equal(chapter.blocks[9].image, undefined)
+    assert.equal(chapter.blocks[9].inline?.[0]?.type, 'text')
+    assert.equal(chapter.title, '图片资产')
+    assertBookInvariants(book)
+
+    // The compatibility wrapper returns the exact same Book without assets bytes.
+    const compat = await createEpubBook(input)
+    assert.deepEqual(compat, book)
+  })
+
+  it('skips an over-limit image file, keeps its alt text and renumbers the surviving assets', async () => {
+    const ok = pngBytes(20, 10)
+    const huge = new Uint8Array(READER_LIMITS.maxAssetBytes + 1)
+    huge.set(pngBytes(10, 10), 0)
+    const body = `<h1>超限图</h1>
+      <p><img src="../images/huge.png" alt="超限图片说明"/></p>
+      <p>正常段落。</p>
+      <p><img src="../images/ok.png" alt="正常图片"/></p>`
+    const bytes = await buildSimpleEpub({
+      title: '超限图测试',
+      chapters: [{ id: 'c1', href: 'text/ch1.xhtml', title: '超限图', body }],
+      navEntries: [{ title: '超限图', href: 'text/ch1.xhtml' }],
+      extraManifest: [
+        { id: 'img-huge', href: 'images/huge.png', mediaType: 'image/png' },
+        { id: 'img-ok', href: 'images/ok.png', mediaType: 'image/png' },
+      ],
+      extraFiles: { 'OEBPS/images/huge.png': huge, 'OEBPS/images/ok.png': ok },
+    })
+    const { book, assets } = await createEpubBookWithAssets({
+      id: 'limit-epub',
+      sourceName: 'limit.epub',
+      data: makeBytes(bytes),
+      addedAt: 1700000000000,
+    })
+    assert.equal(assets.length, 1)
+    assert.deepEqual(assets.map((asset) => [asset.id, asset.mediaType, asset.width, asset.height]), [['asset-1', 'image/png', 20, 10]])
+    assert.deepEqual(book.assets, [{ id: 'asset-1', mediaType: 'image/png', bytes: ok.byteLength, width: 20, height: 10 }])
+    const chapter = book.chapters[0]
+    assert.deepEqual(chapter.blocks.map((block) => [block.type, block.text]), [
+      ['heading', '超限图'],
+      ['paragraph', '超限图片说明'],
+      ['paragraph', '正常段落。'],
+      ['image', '正常图片'],
+    ])
+    assert.equal(chapter.blocks[1].image, undefined)
+    assert.deepEqual(chapter.blocks[3].image, { assetId: 'asset-1', alt: '正常图片', width: 20, height: 10 })
+    assertBookInvariants(book)
+  })
+
+  it('maps MathML to inline math nodes and display math blocks with a sanitized tree', async () => {
+    const body = `<h1>公式章</h1>
+      <p>行内公式 <math xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mfrac><mi>a</mi><mi>b</mi></mfrac><annotation encoding="application/x-tex">\\frac{a}{b}</annotation></semantics></math> 结束。</p>
+      <math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mrow><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></mrow><annotation encoding="application/x-tex">E=mc^2</annotation></math>
+      <p><math xmlns="http://www.w3.org/1998/Math/MathML" display="block"><mi>x</mi><mo>+</mo><mi>y</mi></math></p>
+      <p>纯文字段落。</p>`
+    const bytes = await buildSimpleEpub({
+      title: '公式之书',
+      chapters: [{ id: 'c1', href: 'text/ch1.xhtml', title: '公式章', body }],
+      navEntries: [{ title: '公式章', href: 'text/ch1.xhtml' }],
+    })
+    const book = await load(bytes)
+    const chapter = book.chapters[0]
+    assert.deepEqual(chapter.blocks.map((block) => block.type), ['heading', 'paragraph', 'math', 'math', 'paragraph'])
+
+    const inlineBlock = chapter.blocks[1]
+    assert.equal(inlineBlock.text, '行内公式 \\frac{a}{b} 结束。')
+    const inlineMath = inlineBlock.inline?.find((node) => node.type === 'math')
+    assert.ok(inlineMath && inlineMath.type === 'math')
+    assert.equal(inlineMath.text, '\\frac{a}{b}')
+    assert.equal(inlineMath.math.format, 'mathml')
+    assert.equal(inlineMath.math.display, false)
+    assert.equal(inlineMath.math.source, '\\frac{a}{b}')
+    assert.equal(inlineMath.math.tree?.type, 'math')
+    assert.equal(inlineMath.math.tree?.children?.[0] && typeof inlineMath.math.tree.children[0] === 'object' && inlineMath.math.tree.children[0].type, 'mfrac')
+    assert.equal(JSON.stringify(inlineMath.math.tree).includes('annotation'), false, 'annotation (TeX source) is not part of the rendered tree')
+    assert.deepEqual(inlineBlock.inline?.map((node) => node.text).join(''), inlineBlock.text)
+
+    const display = chapter.blocks[2]
+    assert.equal(display.text, 'E=mc^2')
+    assert.equal(display.inline, undefined)
+    assert.equal(display.math?.format, 'mathml')
+    assert.equal(display.math?.display, true)
+    assert.equal(display.math?.source, 'E=mc^2')
+    assert.equal(display.math?.tree?.type, 'math')
+    const row = display.math?.tree?.children?.[0]
+    assert.ok(row && typeof row === 'object' && row.type === 'mrow')
+    assert.ok((row.children ?? []).length > 0)
+
+    const paragraphDisplay = chapter.blocks[3]
+    assert.equal(paragraphDisplay.text, 'x+y')
+    assert.equal(paragraphDisplay.math?.display, true)
+    assert.equal(paragraphDisplay.math?.format, 'mathml')
+    assert.equal(paragraphDisplay.math?.tree?.type, 'math')
+    assert.equal(paragraphDisplay.inline, undefined, 'a display-only paragraph is promoted to a math block')
+    assert.ok(chapter.text.includes('E=mc^2'))
+    assert.ok(chapter.text.includes('x+y'))
+    assertBookInvariants(book)
+  })
+
+  it('emits table blocks, typed inline runs and nested list markers', async () => {
+    const body = `<h1>排版测试</h1>
+      <table>
+        <thead><tr><th>列一</th><th>列二</th></tr></thead>
+        <tbody>
+          <tr><td>甲</td><td><strong>乙</strong></td></tr>
+          <tr><td colspan="2">合并单元格文字</td></tr>
+        </tbody>
+      </table>
+      <table><tr><td>无表头甲</td><td>无表头乙</td></tr></table>
+      <table><thead><tr><th>表头一</th></tr><tr><th>表头二</th></tr></thead><tbody><tr><td>数据</td></tr></tbody></table>
+      <p>排版：<strong>粗体</strong>、<em>斜体</em>、<code>代码</code>、<del>删除</del>、<sup>上标</sup>、<sub>下标</sub>、<a href="https://example.com/x">链接文字</a>。</p>
+      <p>外部链接后文字</p>
+      <ul><li>项目甲<ul><li>子项乙<ol start="3"><li>孙项丙</li></ol></li></ul></li><li>项目丁</li></ul>
+      <ol start="2"><li>编号二</li><li>编号三</li></ol>`
+    const bytes = await buildSimpleEpub({
+      title: '排版之书',
+      chapters: [{ id: 'c1', href: 'text/ch1.xhtml', title: '排版测试', body }],
+      navEntries: [{ title: '排版测试', href: 'text/ch1.xhtml' }],
+    })
+    const book = await load(bytes)
+    const chapter = book.chapters[0]
+    assert.deepEqual(chapter.blocks.map((block) => [block.type, block.text]), [
+      ['heading', '排版测试'],
+      ['table', '列一 列二 甲 乙 合并单元格文字'],
+      ['table', '无表头甲 无表头乙'],
+      ['table', '表头一 表头二 数据'],
+      ['paragraph', '排版：粗体、斜体、代码、删除、上标、下标、链接文字。'],
+      ['paragraph', '外部链接后文字'],
+      ['list-item', '项目甲'],
+      ['list-item', '子项乙'],
+      ['list-item', '孙项丙'],
+      ['list-item', '项目丁'],
+      ['list-item', '编号二'],
+      ['list-item', '编号三'],
+    ])
+    const [tableA, tableB, tableC] = [chapter.blocks[1], chapter.blocks[2], chapter.blocks[3]]
+    assert.deepEqual(tableA.table, {
+      rows: [['列一', '列二'], ['甲', '乙'], ['合并单元格文字']],
+      headerRows: 1,
+    })
+    assert.equal(tableA.inline, undefined)
+    assert.deepEqual(tableB.table, { rows: [['无表头甲', '无表头乙']], headerRows: 1 })
+    assert.deepEqual(tableC.table, { rows: [['表头一'], ['表头二'], ['数据']], headerRows: 2 })
+
+    const inlineBlock = chapter.blocks[4]
+    assert.deepEqual(inlineBlock.inline?.map((node) => node.text).join(''), inlineBlock.text)
+    const findRun = (text: string) => {
+      const run = inlineBlock.inline?.find((node) => node.type === 'text' && node.text === text)
+      if (!run || run.type !== 'text') throw new Error(`missing text run: ${text}`)
+      return run
+    }
+    assert.deepEqual(findRun('粗体').marks, ['strong'])
+    assert.deepEqual(findRun('斜体').marks, ['emphasis'])
+    assert.deepEqual(findRun('代码').marks, ['code'])
+    assert.deepEqual(findRun('删除').marks, ['del'])
+    assert.deepEqual(findRun('上标').marks, ['sup'])
+    assert.deepEqual(findRun('下标').marks, ['sub'])
+    const linkRun = findRun('链接文字')
+    assert.deepEqual(linkRun.marks, ['link'])
+    assert.equal(linkRun.href, 'https://example.com/x')
+    assert.deepEqual(findRun('排版：').marks, undefined)
+    assert.equal(chapter.blocks[5].inline?.[0]?.type, 'text')
+
+    assert.deepEqual(
+      chapter.blocks.slice(6).map((block) => [block.text, block.list]),
+      [
+        ['项目甲', { ordered: false, depth: 1, marker: '•' }],
+        ['子项乙', { ordered: false, depth: 2, marker: '•' }],
+        ['孙项丙', { ordered: true, depth: 3, marker: '3.' }],
+        ['项目丁', { ordered: false, depth: 1, marker: '•' }],
+        ['编号二', { ordered: true, depth: 1, marker: '2.' }],
+        ['编号三', { ordered: true, depth: 1, marker: '3.' }],
+      ],
+    )
+    assertBookInvariants(book)
   })
 })

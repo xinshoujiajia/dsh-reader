@@ -6,6 +6,7 @@
  * - place the floating selection toolbar inside the reader root.
  */
 import type {
+  HighlightColor,
   Page,
   PageSegment,
   ReadingReference,
@@ -65,12 +66,80 @@ export function mapSelectionToRange(page: Page, localStart: number, localEnd: nu
   return { chapterIndex: page.chapterIndex, start, end }
 }
 
+/** One rendered text leaf or atomic node, described by its absolute chapter offsets. */
+export interface ChapterOffsetLeaf {
+  /** Absolute UTF-16 offset in chapter.text of the leaf's first character. */
+  start: number
+  /** Exclusive absolute UTF-16 offset of the leaf's end. */
+  end: number
+  /** Atomics (inline math/image) behave as a single unit when a selection touches them. */
+  atomic?: boolean
+}
+
+/**
+ * Pure core of the DOM selection mapping: translate an offset local to one
+ * rendered leaf into an absolute chapter UTF-16 offset.
+ *
+ * - Text leaves (`atomic !== true`) clamp the local offset into the leaf and add it
+ *   to the leaf start. A non-finite local offset falls back to the leaf's start
+ *   for `'start'` boundaries and its end for `'end'` boundaries.
+ * - Atomic leaves are never split: a start boundary inside one moves to the atom
+ *   start, while an end boundary includes the atom only when it actually lies
+ *   inside or after its beginning.
+ */
+export function mapLeafPointToChapterOffset(
+  leaf: ChapterOffsetLeaf,
+  localOffset: number,
+  edge: 'start' | 'end' = 'start',
+): number {
+  const rawStart = Number.isFinite(leaf.start) ? leaf.start : 0
+  const rawEnd = Number.isFinite(leaf.end) ? leaf.end : rawStart
+  const low = Math.min(rawStart, rawEnd)
+  const high = Math.max(rawStart, rawEnd)
+  const length = high - low
+  if (leaf.atomic === true) {
+    if (edge === 'start') return low
+    return Number.isFinite(localOffset) && localOffset > 0 ? high : low
+  }
+  if (!Number.isFinite(localOffset)) return edge === 'end' ? high : low
+  return low + Math.max(0, Math.min(localOffset, length))
+}
+
+/**
+ * Validate and clamp absolute chapter offsets gathered from the rendered leaves
+ * into a selection inside `page`. Reversed endpoints are normalized; collapsed,
+ * non-finite or out-of-page ranges return null. When `chapterLength` is given the
+ * upper bound is additionally capped to the chapter's canonical text length.
+ */
+export function mapChapterOffsetsToRange(
+  page: Pick<Page, 'chapterIndex' | 'startOffset' | 'endOffset'>,
+  start: number,
+  end: number,
+  chapterLength?: number,
+): PageLocalSelection | null {
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null
+  let low = Math.min(page.startOffset, page.endOffset)
+  let high = Math.max(page.startOffset, page.endOffset)
+  if (chapterLength !== undefined && Number.isFinite(chapterLength)) {
+    high = Math.max(low, Math.min(high, chapterLength))
+  }
+  if (high <= low) return null
+  const a = Math.max(low, Math.min(Math.min(start, end), high))
+  const b = Math.max(low, Math.min(Math.max(start, end), high))
+  if (a >= b) return null
+  return { chapterIndex: page.chapterIndex, start: a, end: b }
+}
+
 export type MarkKind = 'highlight' | 'quote'
 
 export interface MarkRange {
   start: number
   end: number
   kind: MarkKind
+  /** Owning highlight id (absent for quotes and for bare range tests). */
+  id?: string
+  /** Preset highlight color (absent for quotes; defaults to yellow for highlights). */
+  color?: HighlightColor
 }
 
 /** A contiguous, styled piece of one rendered block segment. */
@@ -81,6 +150,9 @@ export interface TextSlice {
   text: string
   highlight: boolean
   quote: boolean
+  /** Present when `highlight` is true so the mark can be clicked and colored. */
+  highlightId?: string
+  highlightColor?: HighlightColor
 }
 
 /**
@@ -90,7 +162,7 @@ export interface TextSlice {
  */
 export function collectMarkRanges(
   chapterIndex: number,
-  highlights: readonly Pick<ReadingReference, 'chapterIndex' | 'start' | 'end' | 'kind'>[],
+  highlights: readonly (Pick<ReadingReference, 'chapterIndex' | 'start' | 'end' | 'kind'> & Partial<Pick<ReadingReference, 'id' | 'color'>>)[],
   quotes: readonly Pick<ReadingReference, 'chapterIndex' | 'start' | 'end' | 'kind'>[],
 ): MarkRange[] {
   const marks: MarkRange[] = []
@@ -98,7 +170,7 @@ export function collectMarkRanges(
     if (item.kind !== 'highlight' || item.chapterIndex !== chapterIndex) continue
     const start = Math.max(0, item.start)
     const end = item.end
-    if (end > start) marks.push({ start, end, kind: 'highlight' })
+    if (end > start) marks.push({ start, end, kind: 'highlight', ...(item.id === undefined ? {} : { id: item.id }), color: item.color ?? 'yellow' })
   }
   for (const item of quotes) {
     if (item.kind !== 'quote' || item.chapterIndex !== chapterIndex) continue
@@ -109,8 +181,15 @@ export function collectMarkRanges(
   return marks
 }
 
-function sameFlags(a: TextSlice, b: boolean, c: boolean): boolean {
-  return a.highlight === b && a.quote === c
+function sameStyle(
+  a: TextSlice,
+  highlight: boolean,
+  quote: boolean,
+  highlightId: string | undefined,
+  highlightColor: HighlightColor | undefined,
+): boolean {
+  return a.highlight === highlight && a.quote === quote
+    && a.highlightId === highlightId && a.highlightColor === highlightColor
 }
 
 /**
@@ -136,7 +215,7 @@ export function sliceSegmentText(
     const from = Math.max(start, Math.max(0, range.start))
     const to = Math.min(end, range.end)
     if (to <= from) continue
-    clipped.push({ start: from, end: to, kind: range.kind })
+    clipped.push({ ...range, start: from, end: to })
     boundaries.add(from)
     boundaries.add(to)
   }
@@ -148,16 +227,29 @@ export function sliceSegmentText(
     if (to <= from) continue
     let highlight = false
     let quote = false
+    let highlightId: string | undefined
+    let highlightColor: HighlightColor | undefined
     for (const range of clipped) {
-      if (range.kind === 'highlight' && range.start <= from && range.end >= to) highlight = true
+      if (range.kind === 'highlight' && range.start <= from && range.end >= to) {
+        // Ranges are passed in state order (oldest first); the newest covering highlight
+        // owns this elementary slice, so overlapping highlights never duplicate text.
+        highlight = true
+        highlightId = range.id
+        highlightColor = range.color ?? 'yellow'
+      }
       if (range.kind === 'quote' && range.start <= from && range.end >= to) quote = true
     }
     const previous = slices[slices.length - 1]
-    if (previous !== undefined && sameFlags(previous, highlight, quote)) {
+    if (previous !== undefined && sameStyle(previous, highlight, quote, highlightId, highlightColor)) {
       previous.end = to
       previous.text += blockText.slice(from, to)
     } else {
-      slices.push({ start: from, end: to, text: blockText.slice(from, to), highlight, quote })
+      const slice: TextSlice = { start: from, end: to, text: blockText.slice(from, to), highlight, quote }
+      if (highlight) {
+        slice.highlightColor = highlightColor
+        if (highlightId !== undefined) slice.highlightId = highlightId
+      }
+      slices.push(slice)
     }
   }
   return slices
@@ -183,6 +275,8 @@ export function toBlockRanges(
     start: mark.start - blockStart,
     end: mark.end - blockStart,
     kind: mark.kind,
+    ...(mark.id === undefined ? {} : { id: mark.id }),
+    ...(mark.color === undefined ? {} : { color: mark.color }),
   }))
 }
 

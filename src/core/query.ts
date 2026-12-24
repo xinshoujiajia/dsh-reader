@@ -115,6 +115,7 @@ function chapterPageBounds(book: Book, chapterIndex: number): { first: number; l
 
 /** Compact summary of a book for lists and snapshots. */
 export function summarizeBook(book: Book): BookSummary {
+  const pdf = book.format === 'pdf' ? book.pdf : undefined
   return {
     id: book.id,
     title: book.title,
@@ -122,9 +123,9 @@ export function summarizeBook(book: Book): BookSummary {
     format: book.format,
     sourceName: book.sourceName,
     addedAt: book.addedAt,
-    chapterCount: book.chapters.length,
-    pageCount: book.pages.length,
-    totalChars: book.totalChars,
+    chapterCount: pdf === undefined ? book.chapters.length : 0,
+    pageCount: pdf === undefined ? book.pages.length : pdf.pageCount,
+    totalChars: pdf === undefined ? book.totalChars : 0,
   }
 }
 

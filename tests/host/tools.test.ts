@@ -491,8 +491,12 @@ test('reader_list_annotations returns pending quotes and highlights, optionally 
     assert.equal(all.activeBookId, t.firstId)
     assert.deepEqual(all.pendingReferences.map((r: any) => r.id), [refA.id, refB.id])
     assert.deepEqual(all.highlights.map((h: any) => h.id), [hlA.id, hlB.id])
-    for (const item of [...all.pendingReferences, ...all.highlights]) {
+    for (const item of all.pendingReferences) {
       assert.deepEqual(Object.keys(item).sort(), ['after', 'before', 'bookId', 'chapterIndex', 'chapterTitle', 'createdAt', 'end', 'id', 'kind', 'pageIndex', 'quote', 'start'].sort())
+    }
+    for (const item of all.highlights) {
+      assert.deepEqual(Object.keys(item).sort(), ['after', 'before', 'bookId', 'chapterIndex', 'chapterTitle', 'color', 'createdAt', 'end', 'id', 'kind', 'pageIndex', 'quote', 'start'].sort())
+      assert.equal(item.color, 'yellow')
     }
     assert.equal(all.pendingReferences[0].kind, 'quote')
     assert.equal(all.highlights[0].kind, 'highlight')

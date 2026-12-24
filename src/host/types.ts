@@ -18,6 +18,19 @@ export interface ReaderPageDetail {
   text: string
 }
 
+/** Fixed-layout PDF page metadata returned by agent navigation; PDFs have no page text. */
+export interface PdfPageDetail {
+  format: 'pdf'
+  bookId: string
+  bookTitle: string
+  pageIndex: number
+  pageCount: number
+  progress: number
+}
+
+/** Text page detail for EPUB/Markdown, or PDF metadata for fixed-layout books. */
+export type ReaderVisiblePage = ReaderPageDetail | PdfPageDetail
+
 export interface ReaderChapterSlice {
   bookId: string
   chapterIndex: number
@@ -66,12 +79,12 @@ export interface ReaderLocationQuery {
 
 export interface ReaderGotoResult {
   snapshot: ReaderSnapshot
-  page: ReaderPageDetail
+  page: ReaderVisiblePage
 }
 
 export interface ReaderTurnPageResult {
   snapshot: ReaderSnapshot
-  page: ReaderPageDetail
+  page: ReaderVisiblePage
   moved: boolean
   message?: string
 }

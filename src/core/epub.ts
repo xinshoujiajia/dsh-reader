@@ -10,8 +10,23 @@
  */
 import * as cheerio from 'cheerio'
 import JSZip from 'jszip'
-import type { BlockType, Book, Chapter, ChapterBlock } from '../shared/contracts.ts'
+import type {
+  BlockType,
+  Book,
+  Chapter,
+  ChapterBlock,
+  ImageSpec,
+  InlineMark,
+  InlineNode,
+  ListSpec,
+  MathSpec,
+  TableSpec,
+} from '../shared/contracts.ts'
+import { READER_LIMITS } from '../shared/contracts.ts'
 import { assembleBook, type CreateBookOptions, type RawTocEntry } from './assemble.ts'
+import { assetMetaOf, decodeImageDataUri, imageDimensions, normalizeImageMediaType, type ExtractedAsset } from './assets.ts'
+import { mathSpecFromMathDom, sanitizeMathDom } from './math.ts'
+import { normalizeInlineNodes, textNode } from './rich.ts'
 import { ReaderError } from './errors.ts'
 import { collapseWhitespace, decodeNamedEntities, normalizeCodeText } from './text.ts'
 
@@ -230,6 +245,24 @@ function resolveHrefPath(baseDir: string, href: string): string {
   return normalizeZipPath(joined)
 }
 
+const IMAGE_MEDIA_BY_EXTENSION: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  jpe: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+}
+
+/** Supported image MIME type guessed from a path (OPF manifest metadata wins). */
+function imageMediaTypeFromPath(path: string): string | undefined {
+  const clean = path.replace(/[?#].*$/, '')
+  const dot = clean.lastIndexOf('.')
+  if (dot === -1) return undefined
+  return normalizeImageMediaType(IMAGE_MEDIA_BY_EXTENSION[clean.slice(dot + 1).toLowerCase()])
+}
+
 /** Split an href into its path part and decoded fragment (without "#"). */
 function splitHref(href: string): { path: string; fragment?: string } {
   const hashIdx = href.indexOf('#')
@@ -267,6 +300,11 @@ interface ExtractedBlock {
   type: BlockType
   text: string
   level?: number
+  inline?: InlineNode[]
+  math?: MathSpec
+  image?: ImageSpec
+  table?: TableSpec
+  list?: ListSpec
 }
 
 interface AnchorLoc {
@@ -337,22 +375,210 @@ function textExcluding(node: DomNode, stop: Set<string>): string {
   return out
 }
 
-function extractDocument(xhtml: string): ExtractedDocument | null {
+export interface ImageResolution {
+  assetId: string
+  mediaType: string
+  width?: number
+  height?: number
+}
+
+function extractDocument(
+  xhtml: string,
+  resolveImage?: (src: string) => ImageResolution | undefined,
+): ExtractedDocument | null {
   const root = parseMarkup(xhtml, '正文文档')
   const blocks: ExtractedBlock[] = []
   const anchors = new Map<string, AnchorLoc>()
   const pending: string[] = []
 
-  const emit = (type: BlockType, raw: string, level?: number): void => {
-    const text = type === 'code' ? normalizeCodeText(raw) : collapseWhitespace(raw)
-    if (!text) return
+  const emitBlock = (block: ExtractedBlock): void => {
     const blockIndex = blocks.length
-    if (level !== undefined) blocks.push({ type, text, level })
-    else blocks.push({ type, text })
+    blocks.push(block)
     for (const id of pending) {
       if (id && !anchors.has(id)) anchors.set(id, { blockIndex, delta: 0 })
     }
     pending.length = 0
+  }
+
+  const emit = (type: BlockType, raw: string, level?: number): void => {
+    const text = type === 'code' ? normalizeCodeText(raw) : collapseWhitespace(raw)
+    if (!text) return
+    emitBlock({ type, text, ...(level !== undefined ? { level } : {}) })
+  }
+
+  const emitInline = (type: BlockType, nodes: InlineNode[], extra: Partial<ExtractedBlock> = {}): void => {
+    const normalized = normalizeInlineNodes(nodes)
+    if (!normalized.text) return
+    emitBlock({ type, text: normalized.text, inline: normalized.inline, ...extra })
+  }
+
+  const paragraphNodes = (nodes: InlineNode[]): { text: string; inline: InlineNode[] } =>
+    normalizeInlineNodes(nodes)
+
+  const emitParagraph = (quote: boolean, nodes: InlineNode[]): void => {
+    const normalized = paragraphNodes(nodes)
+    if (!normalized.text) return
+    if (normalized.inline.length === 1) {
+      const only = normalized.inline[0]!
+      if (only.type === 'image') {
+        emitBlock({ type: 'image', text: normalized.text, image: only.image })
+        return
+      }
+      if (only.type === 'math' && only.math.display) {
+        emitBlock({ type: 'math', text: normalized.text, math: only.math })
+        return
+      }
+    }
+    emitBlock({ type: quote ? 'quote' : 'paragraph', text: normalized.text, inline: normalized.inline })
+  }
+
+  const imageFromElement = (el: DomNode, src: string | undefined): InlineNode | undefined => {
+    if (!src || !resolveImage) return undefined
+    const resolved = resolveImage(src)
+    if (!resolved) {
+      const alt = collapseWhitespace(getAttr(el, 'alt') ?? getAttr(el, 'title') ?? '')
+      return alt ? textNode(alt) : undefined
+    }
+    const alt = collapseWhitespace(getAttr(el, 'alt') ?? '')
+    const title = collapseWhitespace(getAttr(el, 'title') ?? '')
+    const text = alt || title || '[图片]'
+    const spec: ImageSpec = {
+      assetId: resolved.assetId,
+      alt: alt || title || '[图片]',
+      ...(title ? { title } : {}),
+      ...(resolved.width !== undefined ? { width: resolved.width } : {}),
+      ...(resolved.height !== undefined ? { height: resolved.height } : {}),
+    }
+    return { type: 'image', image: spec, text }
+  }
+
+  const svgImageFromElement = (el: DomNode): InlineNode | undefined => {
+    const image = findFirst(el, 'image')
+    if (!image) return undefined
+    const href = getAttr(image, 'href') ?? getAttr(image, 'xlink:href') ?? getAttr(image, 'XLINK:HREF')
+    return imageFromElement(image, href)
+  }
+
+  const mathFromElement = (el: DomNode): { spec: MathSpec; text: string } => {
+    const display = (getAttr(el, 'display') ?? '').toLowerCase() === 'block'
+      || (getAttr(el, 'mode') ?? '').toLowerCase() === 'display'
+    const annotation = findFirst(el, 'annotation')
+    const tex = annotation ? collapseWhitespace(rawTextOf(annotation)) : ''
+    const alttext = collapseWhitespace(getAttr(el, 'alttext') ?? '')
+    const source = collapseWhitespace(alttext || tex || rawTextOf(el) || '[公式]').slice(0, READER_LIMITS.maxMathChars) || '[公式]'
+    const tree = sanitizeMathDom(el as never)
+    const spec = mathSpecFromMathDom(el, source, display, tree)
+    return { spec, text: source }
+  }
+
+  const inlineStyleMarks: Record<string, InlineMark> = {
+    strong: 'strong', b: 'strong', em: 'emphasis', i: 'emphasis', code: 'code',
+    del: 'del', s: 'del', strike: 'del', sup: 'sup', sub: 'sub',
+  }
+
+  const inlineFromDom = (
+    node: DomNode,
+    stop: Set<string> = EMPTY_STOP,
+    marks: InlineMark[] = [],
+    href?: string,
+  ): InlineNode[] => {
+    const out: InlineNode[] = []
+    for (const child of node.children ?? []) {
+      if (child.type === 'text' || child.type === 'cdata') {
+        const raw = rawNodeText(child)
+        if (raw) out.push(textNode(raw, marks, href))
+        continue
+      }
+      if (!isElement(child)) continue
+      const tag = localTag(child)
+      if (stop.has(tag)) continue
+      if (tag === 'img') {
+        const image = imageFromElement(child, getAttr(child, 'src'))
+        if (image) out.push(image)
+        continue
+      }
+      if (tag === 'image') {
+        const image = imageFromElement(child, getAttr(child, 'href') ?? getAttr(child, 'xlink:href'))
+        if (image) out.push(image)
+        continue
+      }
+      if (tag === 'picture') {
+        const image = findFirst(child, 'img')
+        const item = image ? imageFromElement(image, getAttr(image, 'src')) : undefined
+        if (item) out.push(item)
+        continue
+      }
+      if (tag === 'svg') {
+        const image = svgImageFromElement(child)
+        if (image) out.push(image)
+        continue
+      }
+      if (tag === 'math') {
+        const { spec, text } = mathFromElement(child)
+        out.push({ type: 'math', math: spec, text })
+        continue
+      }
+      if (SKIP_TAGS.has(tag) || INLINE_SKIP_TAGS.has(tag)) continue
+      if (tag === 'br') {
+        out.push(textNode(' ', marks, href))
+        continue
+      }
+      if (tag === 'a') {
+        const linkHref = getAttr(child, 'href')
+        out.push(...inlineFromDom(child, stop, [...marks, 'link'], linkHref))
+        continue
+      }
+      const styleMark = inlineStyleMarks[tag]
+      if (styleMark) {
+        out.push(...inlineFromDom(child, stop, [...marks, styleMark], href))
+        continue
+      }
+      if (BLOCK_TAGS.has(tag)) {
+        out.push(textNode(' ', marks, href))
+        out.push(...inlineFromDom(child, stop, marks, href))
+        out.push(textNode(' ', marks, href))
+        continue
+      }
+      out.push(...inlineFromDom(child, stop, marks, href))
+    }
+    return out
+  }
+
+  const tableFromElement = (table: DomNode): void => {
+    const rowElements: Array<{ tr: DomNode; head: boolean }> = []
+    const collectRows = (node: DomNode, inHead: boolean): void => {
+      for (const child of childElements(node)) {
+        const tag = localTag(child)
+        if (tag === 'tr') rowElements.push({ tr: child, head: inHead })
+        else if (tag === 'thead' || tag === 'tbody' || tag === 'tfoot') collectRows(child, inHead || tag === 'thead')
+      }
+    }
+    collectRows(table, false)
+    const collectedRows: Array<{ cells: string[]; head: boolean }> = []
+    for (const { tr, head: inHead } of rowElements) {
+      const cells: string[] = []
+      let hasHeaderCell = false
+      for (const cell of childElements(tr)) {
+        const tag = localTag(cell)
+        if (tag !== 'td' && tag !== 'th') continue
+        if (tag === 'th') hasHeaderCell = true
+        const text = paragraphNodes(inlineFromDom(cell)).text
+        if (text) cells.push(text)
+      }
+      if (cells.length > 0) collectedRows.push({ cells, head: inHead || hasHeaderCell })
+    }
+    if (collectedRows.length === 0) return
+    let headerRows = 0
+    for (const row of collectedRows) {
+      if (!row.head) break
+      headerRows++
+    }
+    if (headerRows === 0) headerRows = 1
+    const rows = collectedRows.map((row) => row.cells)
+    const text = collapseWhitespace(rows.map(row => row.join(' ')).join(' '))
+    if (!text) return
+    const spec: TableSpec = { rows, headerRows }
+    emitBlock({ type: 'table', text, table: spec })
   }
 
   const pushOwnAnchors = (el: DomNode): void => {
@@ -438,21 +664,22 @@ function extractDocument(xhtml: string): ExtractedDocument | null {
     return true
   }
 
-  const emitOneListItem = (li: DomNode, quote: boolean): void => {
+  const emitOneListItem = (li: DomNode, quote: boolean, info: { ordered: boolean; depth: number; marker: string }): void => {
     pushListItemAnchors(li)
     // One list-item block per <li>: its own text only; nested lists emit their
     // own items afterwards, so nested text is never collected twice.
-    emit(quote ? 'quote' : 'list-item', rawInline(li, LIST_NESTED))
-    emitListItemExtras(li, quote)
+    emitInline(quote ? 'quote' : 'list-item', inlineFromDom(li, LIST_NESTED), { list: info })
+    emitListItemExtras(li, quote, info.depth)
   }
 
-  const emitListItemExtras = (node: DomNode, quote: boolean): void => {
+  const emitListItemExtras = (node: DomNode, quote: boolean, depth: number): void => {
     for (const child of childElements(node)) {
       const tag = localTag(child)
-      if (SKIP_TAGS.has(tag)) continue
-      if (tag === 'ul' || tag === 'ol' || tag === 'menu' || tag === 'dir') {
+      const nestedList = tag === 'ul' || tag === 'ol' || tag === 'menu' || tag === 'dir'
+      if (!nestedList && SKIP_TAGS.has(tag)) continue
+      if (nestedList) {
         pushOwnAnchors(child)
-        emitList(child, quote)
+        emitList(child, quote, depth + 1)
       } else if (tag === 'pre') {
         pushAnchorSubtree(child)
         emit('code', rawPre(child))
@@ -460,19 +687,25 @@ function extractDocument(xhtml: string): ExtractedDocument | null {
         pushOwnAnchors(child)
         walkChildren(child, true)
       } else if (LIST_EXTRA_CONTAINERS.has(tag)) {
-        emitListItemExtras(child, quote)
+        emitListItemExtras(child, quote, depth)
       }
     }
   }
 
-  const emitList = (list: DomNode, quote: boolean): void => {
+  const emitList = (list: DomNode, quote: boolean, depth: number): void => {
+    const ordered = localTag(list) === 'ol'
+    const rawStart = Number(getAttr(list, 'start') ?? '1')
+    const start = Number.isFinite(rawStart) && rawStart >= 1 ? Math.floor(rawStart) : 1
+    let itemIndex = 0
     for (const child of childElements(list)) {
       const tag = localTag(child)
       if (tag === 'li') {
-        emitOneListItem(child, quote)
+        const marker = ordered ? `${start + itemIndex}.` : '•'
+        emitOneListItem(child, quote, { ordered, depth, marker })
+        itemIndex++
       } else if (tag === 'ul' || tag === 'ol' || tag === 'menu' || tag === 'dir') {
         pushOwnAnchors(child)
-        emitList(child, quote)
+        emitList(child, quote, depth + 1)
       }
     }
   }
@@ -483,23 +716,24 @@ function extractDocument(xhtml: string): ExtractedDocument | null {
    * handled by their own branch and never also contribute to the inline run.
    */
   const walkChildren = (container: DomNode, quote: boolean): void => {
-    let inlineParts: string[] = []
+    let inlineParts: InlineNode[] = []
     const flushInline = (): void => {
       if (inlineParts.length === 0) return
-      const raw = inlineParts.join('')
+      const nodes = inlineParts
       inlineParts = []
-      emit(quote ? 'quote' : 'paragraph', raw)
+      emitParagraph(quote, nodes)
     }
     const children = container.children ?? []
     for (let ci = 0; ci < children.length; ci++) {
       const child = children[ci]
       if (child.type === 'text' || child.type === 'cdata') {
-        inlineParts.push(rawNodeText(child))
+        inlineParts.push(textNode(rawNodeText(child)))
         continue
       }
       if (!isElement(child)) continue
       const tag = localTag(child)
-      if (SKIP_TAGS.has(tag)) continue
+      const richTag = tag === 'img' || tag === 'image' || tag === 'picture' || tag === 'svg' || tag === 'math'
+      if (!richTag && SKIP_TAGS.has(tag)) continue
       switch (tag) {
         case 'h1':
         case 'h2':
@@ -509,13 +743,13 @@ function extractDocument(xhtml: string): ExtractedDocument | null {
         case 'h6': {
           flushInline()
           pushAnchorSubtree(child)
-          emit('heading', rawInline(child), Number(tag.charAt(1)))
+          emitInline('heading', inlineFromDom(child), { level: Number(tag.charAt(1)) })
           break
         }
         case 'p': {
           flushInline()
           pushAnchorSubtree(child)
-          emit(quote ? 'quote' : 'paragraph', rawInline(child))
+          emitParagraph(quote, inlineFromDom(child))
           break
         }
         case 'blockquote': {
@@ -530,13 +764,13 @@ function extractDocument(xhtml: string): ExtractedDocument | null {
         case 'dir': {
           flushInline()
           pushOwnAnchors(child)
-          emitList(child, quote)
+          emitList(child, quote, 1)
           break
         }
         case 'li': {
           // Stray <li> outside a list: still emit a list item.
           flushInline()
-          emitOneListItem(child, quote)
+          emitOneListItem(child, quote, { ordered: false, depth: 1, marker: '•' })
           break
         }
         case 'pre': {
@@ -552,12 +786,12 @@ function extractDocument(xhtml: string): ExtractedDocument | null {
             emit('code', rawPre(child))
           } else {
             pushAnchorSubtree(child)
-            inlineParts.push(rawInline(child))
+            inlineParts.push(...inlineFromDom(child))
           }
           break
         }
         case 'br': {
-          inlineParts.push(' ')
+          inlineParts.push(textNode(' '))
           break
         }
         case 'hr': {
@@ -565,6 +799,36 @@ function extractDocument(xhtml: string): ExtractedDocument | null {
           break
         }
         case 'img':
+        case 'image':
+        case 'picture':
+        case 'svg': {
+          flushInline()
+          pushAnchorSubtree(child)
+          const node = tag === 'img' || tag === 'image'
+            ? imageFromElement(child, getAttr(child, 'src') ?? getAttr(child, 'href') ?? getAttr(child, 'xlink:href'))
+            : tag === 'picture'
+              ? (() => { const img = findFirst(child, 'img'); return img ? imageFromElement(img, getAttr(img, 'src')) : undefined })()
+              : svgImageFromElement(child)
+          if (node && node.type === 'image') {
+            emitBlock({ type: 'image', text: node.text, image: node.image })
+          } else if (node) {
+            emitParagraph(quote, [node])
+          }
+          break
+        }
+        case 'math': {
+          flushInline()
+          pushAnchorSubtree(child)
+          const { spec, text } = mathFromElement(child)
+          emitBlock({ type: 'math', text, math: spec })
+          break
+        }
+        case 'table': {
+          flushInline()
+          pushOwnAnchors(child)
+          tableFromElement(child)
+          break
+        }
         case 'wbr':
         case 'rt':
         case 'rp': {
@@ -579,7 +843,7 @@ function extractDocument(xhtml: string): ExtractedDocument | null {
             // Inline (em, strong, a, span, code, ...) or unknown element:
             // appended to the current paragraph, anchors map to that block.
             pushAnchorSubtree(child)
-            inlineParts.push(rawInline(child))
+            inlineParts.push(...inlineFromDom(child))
           }
           break
         }
@@ -750,7 +1014,22 @@ function isContentDocument(item: ManifestItem): boolean {
   return /\.(xhtml|html|htm)$/i.test(item.path)
 }
 
-async function parseEpub(zip: ZipInstance, input: EpubBookInput, options?: CreateBookOptions): Promise<Book> {
+type PendingAssetSource =
+  | { kind: 'file'; file: ZipFile }
+  | { kind: 'data'; data: Uint8Array; width?: number; height?: number }
+
+interface PendingAsset {
+  /** Id written into ImageSpec while the spine is being parsed. */
+  provisionalId: string
+  mediaType: string
+  source: PendingAssetSource
+}
+
+async function parseEpub(
+  zip: ZipInstance,
+  input: EpubBookInput,
+  options?: CreateBookOptions,
+): Promise<{ book: Book; assets: ExtractedAsset[] }> {
   const index = buildZipIndex(zip)
 
   // --- container.xml -> OPF path ------------------------------------------
@@ -804,6 +1083,53 @@ async function parseEpub(zip: ZipInstance, input: EpubBookInput, options?: Creat
   }
   if (manifest.size === 0) throw new ReaderError('parse-error', 'OPF 的 manifest 为空，没有可读内容')
 
+  // --- image assets referenced by spine documents --------------------------
+  // References are collected synchronously while extracting XHTML; bytes are
+  // only read afterwards for assets that survive into a readable chapter, so
+  // unreferenced or oversized manifest images never cost memory.
+  const manifestImages = new Map<string, ManifestItem>()
+  for (const item of manifest.values()) {
+    if (normalizeImageMediaType(item.mediaType)) manifestImages.set(item.path.toLowerCase(), item)
+  }
+  const pendingAssets: PendingAsset[] = []
+  const pendingByKey = new Map<string, PendingAsset>()
+  const registerPendingAsset = (key: string, mediaType: string, source: PendingAssetSource): ImageResolution => {
+    let pending = pendingByKey.get(key)
+    if (!pending) {
+      pending = { provisionalId: `asset-${pendingAssets.length + 1}`, mediaType, source }
+      pendingByKey.set(key, pending)
+      pendingAssets.push(pending)
+    }
+    return { assetId: pending.provisionalId, mediaType: pending.mediaType }
+  }
+  const createImageResolver = (documentPath: string): ((src: string) => ImageResolution | undefined) => {
+    const documentDir = dirname(documentPath)
+    return (rawSrc: string): ImageResolution | undefined => {
+      const src = rawSrc.trim()
+      if (!src) return undefined
+      if (/^data:/i.test(src)) {
+        const decoded = decodeImageDataUri(src)
+        if (!decoded || decoded.data.byteLength === 0 || decoded.data.byteLength > READER_LIMITS.maxAssetBytes) return undefined
+        return registerPendingAsset(`data:${src}`, decoded.mediaType, {
+          kind: 'data',
+          data: decoded.data,
+          ...(decoded.width !== undefined ? { width: decoded.width } : {}),
+          ...(decoded.height !== undefined ? { height: decoded.height } : {}),
+        })
+      }
+      // External URLs and non-archive schemes are never fetched by the core.
+      if (src.startsWith('//') || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(src)) return undefined
+      const assetPath = resolveHrefPath(documentDir, src)
+      if (!assetPath) return undefined
+      const file = lookupZipFile(index, assetPath)
+      if (!file) return undefined
+      const manifestItem = manifestImages.get(assetPath.toLowerCase())
+      const mediaType = normalizeImageMediaType(manifestItem?.mediaType) ?? imageMediaTypeFromPath(assetPath)
+      if (!mediaType) return undefined
+      return registerPendingAsset(`file:${assetPath.toLowerCase()}`, mediaType, { kind: 'file', file })
+    }
+  }
+
   // --- spine ---------------------------------------------------------------
   const spineEl = firstChild(pkg, 'spine')
   if (!spineEl) throw new ReaderError('parse-error', 'OPF 文件缺少 spine')
@@ -823,12 +1149,20 @@ async function parseEpub(zip: ZipInstance, input: EpubBookInput, options?: Creat
     const file = lookupZipFile(index, item.path)
     if (!file) continue // referenced but absent from the archive: skip
     const xhtml = await readZipText(file, item.href)
-    const extracted = extractDocument(xhtml)
+    const extracted = extractDocument(xhtml, createImageResolver(item.path))
     if (!extracted || extracted.blocks.length === 0) continue // drop empty documents
 
-    const blocks: ChapterBlock[] = extracted.blocks.map((block, i) =>
-      block.level !== undefined ? { index: i, type: block.type, text: block.text, level: block.level } : { index: i, type: block.type, text: block.text },
-    )
+    const blocks: ChapterBlock[] = extracted.blocks.map((block, i) => ({
+      index: i,
+      type: block.type,
+      text: block.text,
+      ...(block.level !== undefined ? { level: block.level } : {}),
+      ...(block.inline !== undefined ? { inline: block.inline } : {}),
+      ...(block.math !== undefined ? { math: block.math } : {}),
+      ...(block.image !== undefined ? { image: block.image } : {}),
+      ...(block.table !== undefined ? { table: block.table } : {}),
+      ...(block.list !== undefined ? { list: block.list } : {}),
+    }))
     const blockStarts: number[] = new Array(blocks.length)
     let offset = 0
     for (let i = 0; i < blocks.length; i++) {
@@ -855,6 +1189,94 @@ async function parseEpub(zip: ZipInstance, input: EpubBookInput, options?: Creat
     byPath.set(item.path.toLowerCase(), runtime)
   }
   if (runtimes.length === 0) throw new ReaderError('parse-error', 'EPUB 中没有可读的正文内容（spine 条目缺失或全部为空）')
+
+  // --- read and validate referenced assets, then fill in dimensions ---------
+  const referencedAssetIds = new Set<string>()
+  for (const runtime of runtimes) {
+    for (const block of runtime.chapter.blocks) {
+      if (block.image) referencedAssetIds.add(block.image.assetId)
+      for (const node of block.inline ?? []) {
+        if (node.type === 'image') referencedAssetIds.add(node.image.assetId)
+      }
+    }
+  }
+  const extractedAssets: ExtractedAsset[] = []
+  const finalAssetIds = new Map<string, string>()
+  const assetDimensions = new Map<string, { width?: number; height?: number }>()
+  let totalAssetBytes = 0
+  for (const pending of pendingAssets) {
+    if (!referencedAssetIds.has(pending.provisionalId)) continue
+    let data: Uint8Array
+    let width: number | undefined
+    let height: number | undefined
+    if (pending.source.kind === 'data') {
+      data = pending.source.data
+      width = pending.source.width
+      height = pending.source.height
+    } else {
+      try {
+        data = await pending.source.file.async('uint8array')
+      } catch {
+        continue // unreadable archive entry: skip the image and keep its alt text
+      }
+      const dims = imageDimensions(data, pending.mediaType)
+      width = dims.width
+      height = dims.height
+    }
+    // Per-image and per-book caps: over-limit assets are skipped, never fatal.
+    if (data.byteLength === 0 || data.byteLength > READER_LIMITS.maxAssetBytes) continue
+    if (totalAssetBytes + data.byteLength > READER_LIMITS.maxBookAssetBytes) continue
+    totalAssetBytes += data.byteLength
+    const id = `asset-${extractedAssets.length + 1}`
+    finalAssetIds.set(pending.provisionalId, id)
+    assetDimensions.set(pending.provisionalId, { width, height })
+    extractedAssets.push({
+      id,
+      mediaType: pending.mediaType,
+      data,
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+    })
+  }
+
+  /** Renumber an ImageSpec to its final asset id, backfilling intrinsic size. */
+  const applyAsset = (spec: ImageSpec): boolean => {
+    const finalId = finalAssetIds.get(spec.assetId)
+    const dims = assetDimensions.get(spec.assetId)
+    if (!finalId || !dims) return false
+    spec.assetId = finalId
+    delete spec.width
+    delete spec.height
+    if (dims.width !== undefined) spec.width = dims.width
+    if (dims.height !== undefined) spec.height = dims.height
+    return true
+  }
+
+  for (const runtime of runtimes) {
+    for (const block of runtime.chapter.blocks) {
+      if (block.image && !applyAsset(block.image)) {
+        // Skipped/over-limit asset: keep the alt text as a normal paragraph.
+        delete block.image
+        block.type = 'paragraph'
+        block.inline = [textNode(block.text)]
+      }
+      if (!block.inline) continue
+      let replaced = false
+      const inline: InlineNode[] = []
+      for (const node of block.inline) {
+        if (node.type !== 'image') {
+          inline.push(node)
+          continue
+        }
+        if (applyAsset(node.image)) inline.push(node)
+        else {
+          inline.push(textNode(node.text))
+          replaced = true
+        }
+      }
+      if (replaced) block.inline = inline
+    }
+  }
 
   // --- navigation / NCX sources -------------------------------------------
   const navItem = Array.from(manifest.values()).find((item) => item.properties.includes('nav'))
@@ -958,7 +1380,7 @@ async function parseEpub(zip: ZipInstance, input: EpubBookInput, options?: Creat
   const providedTitle = typeof input.title === 'string' ? input.title.trim() : ''
   const title = providedTitle || dcTitle || runtimes[0].chapter.title || input.sourceName
 
-  return assembleBook({
+  const book = assembleBook({
     id: input.id,
     title,
     ...(author ? { author } : {}),
@@ -969,14 +1391,20 @@ async function parseEpub(zip: ZipInstance, input: EpubBookInput, options?: Creat
     toc: tocRaw,
     charsPerPage: options?.charsPerPage,
   })
+  if (extractedAssets.length > 0) book.assets = extractedAssets.map(assetMetaOf)
+  return { book, assets: extractedAssets }
 }
 
 /**
- * Parse an EPUB (2 or 3) archive into a fully paginated Book.
+ * Parse an EPUB (2 or 3) archive into a fully paginated Book plus its
+ * referenced image assets (binary bytes keyed by stable `asset-N` ids).
  * Invalid ZIP archives, missing container.xml/OPF, unusable manifests/spines
  * and books without a single readable paragraph throw ReaderError('parse-error').
  */
-export async function createEpubBook(input: EpubBookInput, options?: CreateBookOptions): Promise<Book> {
+export async function createEpubBookWithAssets(
+  input: EpubBookInput,
+  options?: CreateBookOptions,
+): Promise<{ book: Book; assets: ExtractedAsset[] }> {
   const data = input?.data
   if (!(data instanceof Uint8Array) || data.byteLength === 0) {
     throw new ReaderError('parse-error', 'EPUB 数据为空或不是有效的字节数组')
@@ -994,4 +1422,9 @@ export async function createEpubBook(input: EpubBookInput, options?: CreateBookO
     const detail = error instanceof Error ? error.message : String(error)
     throw new ReaderError('parse-error', `EPUB 解析失败：${detail}`, { cause: error })
   }
+}
+
+/** Parse an EPUB into a Book; image bytes are returned separately by {@link createEpubBookWithAssets}. */
+export async function createEpubBook(input: EpubBookInput, options?: CreateBookOptions): Promise<Book> {
+  return (await createEpubBookWithAssets(input, options)).book
 }

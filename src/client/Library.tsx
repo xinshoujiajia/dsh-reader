@@ -77,7 +77,9 @@ function useFileDrop(onFiles: (files: File[]) => void): { active: boolean; bind:
 }
 
 function formatLabel(format: BookFormat): string {
-  return format === 'epub' ? 'EPUB' : 'MD'
+  if (format === 'epub') return 'EPUB'
+  if (format === 'pdf') return 'PDF'
+  return 'MD'
 }
 
 function DropVeil({ t }: { t: Translate }): React.ReactElement {
@@ -114,6 +116,8 @@ function BookCard({ book, t, openingId, deletingId, importing, onOpenBook, onDel
   const title = book.title.trim() || book.sourceName
   const author = (book.author ?? '').trim() || t('library.authorUnknown')
   const epub = book.format === 'epub'
+  const pdf = book.format === 'pdf'
+  const formatClass = pdf ? 'pdf' : epub ? 'epub' : 'md'
   const busyOtherDelete = deletingId !== null && deletingId !== book.id
 
   const confirmDelete = async (): Promise<void> => {
@@ -125,7 +129,7 @@ function BookCard({ book, t, openingId, deletingId, importing, onOpenBook, onDel
   }
 
   return (
-    <article className={`dshr-book-card is-${epub ? 'epub' : 'md'}${opening ? ' is-opening' : ''}`}>
+    <article className={`dshr-book-card is-${formatClass}${opening ? ' is-opening' : ''}`}>
       <button
         type="button"
         className="dshr-book-main"
@@ -144,7 +148,9 @@ function BookCard({ book, t, openingId, deletingId, importing, onOpenBook, onDel
         <span className="dshr-book-info">
           <span className="dshr-book-title">{title}</span>
           <span className="dshr-book-author">{author}</span>
-          <span className="dshr-book-meta">{t('library.meta', { chapters: book.chapterCount, pages: book.pageCount })}</span>
+          <span className="dshr-book-meta">
+            {pdf ? t('library.metaPdf', { pages: book.pageCount }) : t('library.meta', { chapters: book.chapterCount, pages: book.pageCount })}
+          </span>
         </span>
       </button>
       {!confirming && (

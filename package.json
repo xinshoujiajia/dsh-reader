@@ -1,7 +1,7 @@
 {
   "name": "@dsh-reader/plugin",
   "version": "0.1.0",
-  "description": "An EPUB and Markdown reader for DeepSeek Harness with a session-bound AI reading companion and agent reading tools.",
+  "description": "An EPUB, Markdown and fixed-layout PDF reader for DeepSeek Harness with a session-bound AI reading companion and agent reading tools.",
   "license": "MIT",
   "type": "module",
   "private": false,
@@ -61,7 +61,9 @@
   "dependencies": {
     "cheerio": "^1.0.0",
     "jszip": "^3.10.1",
-    "markdown-it": "^14.1.0"
+    "markdown-it": "^14.1.0",
+    "pdfjs-dist": "6.5.438",
+    "temml": "0.14.1"
   },
   "devDependencies": {
     "@types/markdown-it": "^14.1.2",

@@ -23,7 +23,7 @@ function sameReadingReference(a: ReadingReference, b: ReadingReference): boolean
   return a.id === b.id && a.bookId === b.bookId && a.chapterIndex === b.chapterIndex
     && a.start === b.start && a.end === b.end && a.chapterTitle === b.chapterTitle
     && a.pageIndex === b.pageIndex && a.quote === b.quote && a.before === b.before && a.after === b.after
-    && a.kind === b.kind && a.createdAt === b.createdAt
+    && a.kind === b.kind && a.createdAt === b.createdAt && (a.color ?? 'yellow') === (b.color ?? 'yellow')
 }
 
 function sameSyncRecord(a: SyncRecord | null, b: SyncRecord | null): boolean {

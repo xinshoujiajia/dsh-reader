@@ -184,6 +184,35 @@ export function IconPlus(props: IconProps): React.ReactElement {
   )
 }
 
+export function IconMinus(props: IconProps): React.ReactElement {
+  return (
+    <Glyph {...props}>
+      <path d="M5 12h14" />
+    </Glyph>
+  )
+}
+
+/** Fit page to width: arrows pointing outward between two vertical edges. */
+export function IconFitWidth(props: IconProps): React.ReactElement {
+  return (
+    <Glyph {...props}>
+      <path d="M4 5v14M20 5v14" />
+      <path d="M8 12h8" />
+      <path d="m11 9-3 3 3 3M13 9l3 3-3 3" />
+    </Glyph>
+  )
+}
+
+/** Clockwise 90° rotation arrow for the PDF page. */
+export function IconRotate(props: IconProps): React.ReactElement {
+  return (
+    <Glyph {...props}>
+      <path d="M20 11a8 8 0 1 0-2.3 6.4" />
+      <path d="M20 4.5V11h-6.2" />
+    </Glyph>
+  )
+}
+
 export function IconX(props: IconProps): React.ReactElement {
   return (
     <Glyph {...props}>

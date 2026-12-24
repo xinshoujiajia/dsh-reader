@@ -9,6 +9,7 @@ import type {
   Book,
   ChatSessionSummary,
   ChatSnapshot,
+  HighlightColor,
   PageTurnReason,
   RpcMethods,
   ReaderSnapshot,
@@ -18,13 +19,22 @@ import css from './styles.css'
 import { isAbortError, rpc, rpcErrorText } from './api'
 import { copyTextToClipboard } from './clipboard'
 import { dragHasFiles, isActivatableTarget, isTypingTarget } from './dom'
-import { arrayBufferToBase64, collectImportableFiles, importRejectKey } from './importing'
+import { arrayBufferToBase64, collectImportableFiles, importErrorText, importPdfFile, importRejectKey, isPdfFilename } from './importing'
 import type { Translate } from './locales'
 import { nextChat, nextSessions, nextSnapshot } from './state'
 import { formatChapterEyebrow } from './messages'
-import { mapSelectionToRange, positionFloatingToolbar } from './selection'
+import { mapSelectionToRange, positionFloatingToolbar, type ToolbarPosition } from './selection'
+import { mapDomSelectionToChapterRange } from './dom-selection'
 import { ReaderPage } from './ReaderPage'
+import { PdfReader, type PdfReaderHandle } from './PdfReader'
+import {
+  activeFormatOfSnapshot,
+  buildPdfQuestionRequest,
+  buildPdfSyncPageRequest,
+  pdfImageErrorText,
+} from './pdf-sharing'
 import { SelectionToolbar, TOOLBAR_HEIGHT, TOOLBAR_WIDTH, type ActiveSelection } from './SelectionToolbar'
+import { HighlightToolbar, HIGHLIGHT_TOOLBAR_HEIGHT, HIGHLIGHT_TOOLBAR_WIDTH } from './HighlightToolbar'
 import { LibraryDialog, LibraryHome } from './Library'
 import { Toc } from './Toc'
 import { ChatSidebar } from './ChatSidebar'
@@ -187,7 +197,8 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
   const [tocCollapsed, setTocCollapsed] = React.useState(false)
   const [selection, setSelection] = React.useState<ActiveSelection | null>(null)
   const [selectionBusy, setSelectionBusy] = React.useState<'mark' | 'quote' | null>(null)
-  const [composerFocusSignal, setComposerFocusSignal] = React.useState(0)
+  const [highlightEditor, setHighlightEditor] = React.useState<{ highlightId: string; position: ToolbarPosition } | null>(null)
+  const [highlightBusy, setHighlightBusy] = React.useState(false)
   const [editingPage, setEditingPage] = React.useState(false)
   const [pageDraft, setPageDraft] = React.useState('')
   const [toasts, setToasts] = React.useState<ToastItem[]>([])
@@ -199,7 +210,11 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
   const rootRef = React.useRef<HTMLDivElement | null>(null)
   const pageRef = React.useRef<HTMLDivElement | null>(null)
   const toolbarRef = React.useRef<HTMLDivElement | null>(null)
+  const highlightToolbarRef = React.useRef<HTMLDivElement | null>(null)
   const readerScrollRef = React.useRef<HTMLDivElement | null>(null)
+  /** Reserved for the AI page-image workflow (step 3): renders the current PDF page off-screen. */
+  const pdfViewerRef = React.useRef<PdfReaderHandle | null>(null)
+  const importAbortRef = React.useRef<AbortController | null>(null)
   const fileInputRef = React.useRef<HTMLInputElement | null>(null)
   const pageInputRef = React.useRef<HTMLInputElement | null>(null)
 
@@ -232,6 +247,7 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
   const inflightRef = React.useRef<Set<AbortController>>(new Set())
   const turningRef = React.useRef(false)
   const selectionBusyRef = React.useRef(false)
+  const highlightBusyRef = React.useRef(false)
   const modeBusyRef = React.useRef(false)
   const sessionMutRef = React.useRef(false)
   const sendingRef = React.useRef(false)
@@ -248,6 +264,7 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
   // derived render values
   const activeBookId = snapshot?.activeBookId ?? null
   const activeBook = activeBookId !== null && book !== null && book.id === activeBookId ? book : null
+  const activeFormat = activeFormatOfSnapshot(snapshot)
   const page = activeBook && snapshot ? activeBook.pages[snapshot.pageIndex] : undefined
   const chapter = page && activeBook ? activeBook.chapters[page.chapterIndex] : undefined
   const pageIndex = snapshot?.pageIndex ?? 0
@@ -260,6 +277,8 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
   bookRef.current = activeBook
   const selectionRef = React.useRef<ActiveSelection | null>(null)
   selectionRef.current = selection
+  const highlightEditorRef = React.useRef<{ highlightId: string; position: ToolbarPosition } | null>(null)
+  highlightEditorRef.current = highlightEditor
   const uiRef = React.useRef({ narrow, compact, tocOpen, chatOpen, libraryOpen })
   uiRef.current = { narrow, compact, tocOpen, chatOpen, libraryOpen }
 
@@ -304,6 +323,9 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      const importController = importAbortRef.current
+      importAbortRef.current = null
+      if (importController) { try { importController.abort() } catch { /* already aborted */ } }
       for (const controller of inflightRef.current) {
         try { controller.abort() } catch { /* already aborted */ }
       }
@@ -453,6 +475,11 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
     setSelection(null)
   }, [])
 
+  const hideHighlightEditor = React.useCallback(() => {
+    highlightEditorRef.current = null
+    setHighlightEditor(null)
+  }, [])
+
   const clearNativeSelection = React.useCallback(() => {
     try { window.getSelection()?.removeAllRanges() } catch { /* ignore */ }
   }, [])
@@ -461,6 +488,9 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
     const pageEl = pageRef.current
     const snap = snapshotRef.current
     const bk = bookRef.current
+    // PDFs are fixed-layout canvases: no text selection, highlight or quote capture.
+    const activeSummary = snap && snap.activeBookId !== null ? snap.books.find(item => item.id === snap.activeBookId) : undefined
+    if (bk?.format === 'pdf' || activeSummary?.format === 'pdf') { hideSelection(); return }
     if (!pageEl || !snap || !bk) { hideSelection(); return }
     const pageObj = bk.pages[snap.pageIndex]
     if (!pageObj) { hideSelection(); return }
@@ -470,16 +500,22 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
     if (!pageEl.contains(range.startContainer) || !pageEl.contains(range.endContainer)) { hideSelection(); return }
     const selectedText = range.toString()
     if (!selectedText || selectedText.trim().length === 0) { hideSelection(); return }
-    // Boundary nodes may be elements or text nodes; Range.toString() lengths are robust for both.
-    const startProbe = document.createRange()
-    startProbe.selectNodeContents(pageEl)
-    startProbe.setEnd(range.startContainer, range.startOffset)
-    const localStart = startProbe.toString().length
-    const endProbe = document.createRange()
-    endProbe.selectNodeContents(pageEl)
-    endProbe.setEnd(range.endContainer, range.endOffset)
-    const localEnd = endProbe.toString().length
-    const mapped = mapSelectionToRange(pageObj, localStart, localEnd)
+    // Rich leaves/atoms carry absolute chapter offsets, so map each endpoint inside its
+    // own leaf rather than measuring the whole page's rendered text (which omits image
+    // alt text and differs from math plain-text projections). Older DOM without those
+    // data attributes keeps the page-local fallback below.
+    let mapped = mapDomSelectionToChapterRange(pageEl, range, pageObj, bk.chapters[pageObj.chapterIndex])
+    if (mapped === null) {
+      const startProbe = document.createRange()
+      startProbe.selectNodeContents(pageEl)
+      startProbe.setEnd(range.startContainer, range.startOffset)
+      const localStart = startProbe.toString().length
+      const endProbe = document.createRange()
+      endProbe.selectNodeContents(pageEl)
+      endProbe.setEnd(range.endContainer, range.endOffset)
+      const localEnd = endProbe.toString().length
+      mapped = mapSelectionToRange(pageObj, localStart, localEnd)
+    }
     const root = rootRef.current
     if (!mapped || !root) { hideSelection(); return }
     const rect = range.getBoundingClientRect()
@@ -503,38 +539,50 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
       text: selectedText,
       position,
     }
+    hideHighlightEditor()
     selectionRef.current = next
     setSelection(next)
-  }, [hideSelection])
+  }, [hideHighlightEditor, hideSelection])
 
-  // Hide the floating toolbar on page/book change, overlay open, scroll or resize.
+  // Hide the floating toolbars on page/book change, overlay open, scroll or resize.
   React.useEffect(() => { hideSelection() }, [activeBookId, pageIndex, hideSelection])
+  React.useEffect(() => {
+    if (activeBook?.format === 'pdf') { hideSelection(); hideHighlightEditor() }
+  }, [activeBook?.format, hideSelection, hideHighlightEditor])
   React.useEffect(() => { if (libraryOpen) hideSelection() }, [libraryOpen, hideSelection])
-  React.useEffect(() => { if (tocOpen || chatOpen) hideSelection() }, [tocOpen, chatOpen, hideSelection])
+  React.useEffect(() => {
+    if ((narrow && tocOpen) || (compact && chatOpen)) hideSelection()
+  }, [narrow, compact, tocOpen, chatOpen, hideSelection])
+  React.useEffect(() => { hideHighlightEditor() }, [activeBookId, pageIndex, hideHighlightEditor])
+  React.useEffect(() => { if (libraryOpen) hideHighlightEditor() }, [libraryOpen, hideHighlightEditor])
+  React.useEffect(() => {
+    if ((narrow && tocOpen) || (compact && chatOpen)) hideHighlightEditor()
+  }, [narrow, compact, tocOpen, chatOpen, hideHighlightEditor])
 
   React.useEffect(() => {
     const onDocMouseDown = (event: MouseEvent): void => {
-      if (!selectionRef.current) return
       const target = event.target as Node | null
-      if (target && toolbarRef.current?.contains(target)) return
-      if (target && pageRef.current?.contains(target)) return
-      hideSelection()
+      if (selectionRef.current) {
+        const keepSelection = Boolean(target && (toolbarRef.current?.contains(target) || pageRef.current?.contains(target)))
+        if (!keepSelection) hideSelection()
+      }
+      if (highlightEditorRef.current) {
+        const inEditor = Boolean(target && highlightToolbarRef.current?.contains(target))
+        const onHighlight = target instanceof Element && Boolean(target.closest('.dshr-page .dshr-hl'))
+        if (!inEditor && !onHighlight) hideHighlightEditor()
+      }
     }
-    const onSelectionChange = (): void => {
-      if (!selectionRef.current) return
-      const sel = window.getSelection()
-      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) hideSelection()
+    const onResize = (): void => {
+      if (selectionRef.current) hideSelection()
+      if (highlightEditorRef.current) hideHighlightEditor()
     }
-    const onResize = (): void => { if (selectionRef.current) hideSelection() }
     document.addEventListener('mousedown', onDocMouseDown, true)
-    document.addEventListener('selectionchange', onSelectionChange)
     window.addEventListener('resize', onResize)
     return () => {
       document.removeEventListener('mousedown', onDocMouseDown, true)
-      document.removeEventListener('selectionchange', onSelectionChange)
       window.removeEventListener('resize', onResize)
     }
-  }, [hideSelection])
+  }, [hideSelection, hideHighlightEditor])
 
   // A file dropped outside a drop zone must never navigate the app away.
   React.useEffect(() => {
@@ -544,15 +592,19 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
     return () => { window.removeEventListener('dragover', guard); window.removeEventListener('drop', guard) }
   }, [])
 
-  // Scroll the reading pane back to the top whenever the page or book changes.
+  // Scroll the reading pane back to the top (and left for zoomed PDF pages) whenever the page or book changes.
   React.useEffect(() => {
     const el = readerScrollRef.current
-    if (el) el.scrollTop = 0
+    if (el) {
+      el.scrollTop = 0
+      el.scrollLeft = 0
+    }
   }, [activeBookId, pageIndex, activeBook?.id])
 
   const handleReaderScroll = React.useCallback(() => {
     if (selectionRef.current) hideSelection()
-  }, [hideSelection])
+    if (highlightEditorRef.current) hideHighlightEditor()
+  }, [hideHighlightEditor, hideSelection])
 
   // ---------------------------------------------------------------- page turns (locked, reason-true)
   const requestPage = React.useCallback(async (target: number, reason: PageTurnReason): Promise<boolean> => {
@@ -572,7 +624,19 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
     stateEpochRef.current += 1
     setTurning(true)
     try {
-      const res = await rpc('page', { pageIndex: index, reason })
+      // PDF sync renders the TARGET page first; only PDF + sync + bound + next
+      // qualifies. A render failure still turns the page without an image (the
+      // Host records a failed lastSync; it never sends text-only PDF prompts).
+      const pageTurn = await buildPdfSyncPageRequest({
+        snapshot: snap,
+        reason,
+        targetPageIndex: index,
+        viewer: pdfViewerRef.current,
+      })
+      if (pageTurn.imageError !== undefined && mountedRef.current && !isAbortError(pageTurn.imageError)) {
+        pushToast('error', t('chat.pdfSyncImageFailed', { page: index + 1 }))
+      }
+      const res = await rpc('page', pageTurn.request)
       if (!mountedRef.current) return false
       applyLocalSnapshot(res.snapshot)
       return true
@@ -661,18 +725,16 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
   const handleCopySelection = React.useCallback(() => {
     const current = selectionRef.current
     if (!current) return
-    hideSelection()
-    clearNativeSelection()
+    // Keep the floating toolbar and native selection in place so further actions stay one click away.
     void copyTextToClipboard(current.text, rootRef.current).then((ok) => {
-      if (mountedRef.current) pushToast(ok ? 'success' : 'error', ok ? t('sel.copied') : t('sel.copyFailed'))
+      if (!ok && mountedRef.current) pushToast('error', t('sel.copyFailed'))
     })
-  }, [clearNativeSelection, hideSelection, pushToast, t])
+  }, [pushToast, t])
 
   const applySelectionMark = React.useCallback((kind: 'mark' | 'quote') => {
     const current = selectionRef.current
     if (!current || selectionBusyRef.current) return
-    hideSelection()
-    clearNativeSelection()
+    // Do not dismiss the toolbar or clear the selection after a successful action.
     selectionBusyRef.current = true
     setSelectionBusy(kind)
     stateEpochRef.current += 1
@@ -689,16 +751,10 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
           const res = await rpc('addHighlight', request)
           if (!mountedRef.current) return
           applyLocalSnapshot(res.snapshot)
-          pushToast('success', t('sel.marked'))
         } else {
           const res = await rpc('addReference', request)
           if (!mountedRef.current) return
           applyLocalSnapshot(res.snapshot)
-          // A quote is not sent yet: open the sidebar (drawer on narrow screens) and hand
-          // keyboard focus to the composer so the reader can type the question immediately.
-          setChatOpen(true)
-          setComposerFocusSignal(n => n + 1)
-          pushToast('success', t('sel.quoted'))
         }
       } catch (error) {
         if (mountedRef.current && !isAbortError(error)) pushToast('error', rpcErrorText(error, t))
@@ -707,10 +763,84 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
         if (mountedRef.current) setSelectionBusy(null)
       }
     })()
-  }, [applyLocalSnapshot, clearNativeSelection, hideSelection, pushToast, t])
+  }, [applyLocalSnapshot, pushToast, t])
 
   const handleMarkSelection = React.useCallback(() => { applySelectionMark('mark') }, [applySelectionMark])
   const handleQuoteSelection = React.useCallback(() => { applySelectionMark('quote') }, [applySelectionMark])
+
+  // ---------------------------------------------------------------- highlight editor actions
+  const handleHighlightClick = React.useCallback((id: string, element: HTMLElement) => {
+    const snap = snapshotRef.current
+    const root = rootRef.current
+    if (!snap || !root || !snap.highlights.some(item => item.id === id && item.kind === 'highlight')) return
+    // A drag-select ending inside a highlight opens the selection toolbar, never this editor.
+    const sel = window.getSelection()
+    if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return
+    const rootRect = root.getBoundingClientRect()
+    const rect = element.getBoundingClientRect()
+    if (rootRect.width <= 0 || rootRect.height <= 0) return
+    hideSelection()
+    clearNativeSelection()
+    const anchor = {
+      left: rect.left - rootRect.left,
+      top: rect.top - rootRect.top,
+      width: rect.width,
+      height: rect.height,
+    }
+    const position = positionFloatingToolbar(
+      anchor,
+      { width: rootRect.width, height: rootRect.height },
+      { width: HIGHLIGHT_TOOLBAR_WIDTH, height: HIGHLIGHT_TOOLBAR_HEIGHT },
+    )
+    const next = { highlightId: id, position }
+    highlightEditorRef.current = next
+    setHighlightEditor(next)
+  }, [clearNativeSelection, hideSelection])
+
+  const handleHighlightColor = React.useCallback((color: HighlightColor) => {
+    const current = highlightEditorRef.current
+    if (!current || highlightBusyRef.current) return
+    const existing = snapshotRef.current?.highlights.find(item => item.id === current.highlightId)
+    if (!existing) { hideHighlightEditor(); return }
+    // Selecting the already-active color is a no-op; the editor stays open.
+    if ((existing.color ?? 'yellow') === color) return
+    highlightBusyRef.current = true
+    setHighlightBusy(true)
+    stateEpochRef.current += 1
+    ;(async () => {
+      try {
+        const res = await rpc('setHighlightColor', { id: current.highlightId, color })
+        if (!mountedRef.current) return
+        applyLocalSnapshot(res.snapshot)
+      } catch (error) {
+        if (mountedRef.current && !isAbortError(error)) pushToast('error', rpcErrorText(error, t))
+      } finally {
+        highlightBusyRef.current = false
+        if (mountedRef.current) setHighlightBusy(false)
+      }
+    })()
+  }, [applyLocalSnapshot, hideHighlightEditor, pushToast, t])
+
+  const handleHighlightDelete = React.useCallback(() => {
+    const current = highlightEditorRef.current
+    if (!current || highlightBusyRef.current) return
+    highlightBusyRef.current = true
+    setHighlightBusy(true)
+    stateEpochRef.current += 1
+    ;(async () => {
+      try {
+        const res = await rpc('removeHighlight', { id: current.highlightId })
+        if (!mountedRef.current) return
+        applyLocalSnapshot(res.snapshot)
+        hideHighlightEditor()
+      } catch (error) {
+        if (mountedRef.current && !isAbortError(error)) pushToast('error', rpcErrorText(error, t))
+      } finally {
+        highlightBusyRef.current = false
+        if (mountedRef.current) setHighlightBusy(false)
+      }
+    })()
+  }, [applyLocalSnapshot, hideHighlightEditor, pushToast, t])
 
   // ---------------------------------------------------------------- pending reference actions
   const runReferenceOp = React.useCallback(async (op: 'remove' | 'clear', id?: string): Promise<void> => {
@@ -802,7 +932,6 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
         setSnapshot(prev => nextSnapshot(prev, res.snapshot, 'local'))
         setChat(prev => nextChat(prev, res.chat))
         setSessions(prev => nextSessions(prev, res.sessions))
-        pushToast('success', t('chat.newSessionCreated'))
         void refreshSessions(true)
       } catch (error) {
         if (mountedRef.current && !isAbortError(error)) {
@@ -845,9 +974,31 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
     stateEpochRef.current += 1
     try {
       const snap = snapshotRef.current
-      // Explicit IDs: [] means "send without quotes"; omitted would default to every pending quote.
-      const referenceIds = snap ? snap.pendingReferences.map(ref => ref.id) : []
-      const res = await rpc('sendMessage', { text, referenceIds })
+      let res: RpcMethods['sendMessage']['res']
+      if (snap && activeFormatOfSnapshot(snap) === 'pdf') {
+        // PDF: every question carries an off-screen render of the current page and
+        // never sends pending quotes or page text. Failure returns false so the
+        // composer restores the typed text; no text-only fallback is ever sent.
+        let request: RpcMethods['sendMessage']['req']
+        try {
+          request = await buildPdfQuestionRequest({
+            snapshot: snap,
+            viewer: pdfViewerRef.current,
+            text,
+            latestSnapshot: () => snapshotRef.current,
+          })
+        } catch (error) {
+          if (mountedRef.current && !isAbortError(error)) {
+            pushToast('error', t('chat.pdfImageFailed', { reason: pdfImageErrorText(error, t) }))
+          }
+          return false
+        }
+        res = await rpc('sendMessage', request)
+      } else {
+        // Explicit IDs: [] means "send without quotes"; omitted would default to every pending quote.
+        const referenceIds = snap ? snap.pendingReferences.map(ref => ref.id) : []
+        res = await rpc('sendMessage', { text, referenceIds })
+      }
       if (!mountedRef.current) return res.sent
       stateEpochRef.current += 1
       setSnapshot(prev => nextSnapshot(prev, res.snapshot, 'local'))
@@ -927,13 +1078,11 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
     deletingRef.current = true
     setDeletingId(bookId)
     stateEpochRef.current += 1
-    const title = snapshotRef.current?.books.find(item => item.id === bookId)?.title ?? ''
     try {
       const res = await rpc('deleteBook', { bookId })
       if (!mountedRef.current) return false
       applyLocalSnapshot(res.snapshot)
       bookCacheRef.current.delete(bookId)
-      pushToast('success', t('library.deleted', { title }))
       return true
     } catch (error) {
       if (mountedRef.current && !isAbortError(error)) pushToast('error', rpcErrorText(error, t))
@@ -963,6 +1112,8 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
       return
     }
     importingRef.current = true
+    const controller = new AbortController()
+    importAbortRef.current = controller
     setImportState({ current: 0, total: list.length, name: list[0].name })
     let imported = 0
     let lastImportedId: string | null = null
@@ -970,6 +1121,7 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
     try {
       for (let i = 0; i < list.length; i += 1) {
         if (!mountedRef.current) return
+        if (controller.signal.aborted) return
         const file = list[i]
         setImportState({ current: i + 1, total: list.length, name: file.name })
         const reject = importRejectKey(file.name, file.size)
@@ -978,27 +1130,34 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
           continue
         }
         try {
-          const buffer = await file.arrayBuffer()
+          let res: RpcMethods['importBook']['res']
+          if (isPdfFilename(file.name)) {
+            // PDFs stream to the Host as the raw request body: no base64 and no client-side size cap.
+            res = await importPdfFile(file, { signal: controller.signal })
+          } else {
+            const buffer = await file.arrayBuffer()
+            if (!mountedRef.current || controller.signal.aborted) return
+            const dataBase64 = arrayBufferToBase64(buffer)
+            stateEpochRef.current += 1
+            res = await rpc('importBook', { filename: file.name, dataBase64 }, { signal: controller.signal })
+          }
           if (!mountedRef.current) return
-          const dataBase64 = arrayBufferToBase64(buffer)
-          stateEpochRef.current += 1
-          const res = await rpc('importBook', { filename: file.name, dataBase64 })
-          if (!mountedRef.current) return
+          if (controller.signal.aborted) return
           stateEpochRef.current += 1
           setSnapshot(prev => nextSnapshot(prev, res.snapshot, 'local'))
           imported += 1
           lastImportedId = res.book.id
-          pushToast('success', t('library.importedOne', { title: res.book.title || res.book.sourceName }))
         } catch (error) {
-          if (mountedRef.current && !isAbortError(error)) {
-            pushToast('error', t('library.importFailed', { name: file.name, reason: rpcErrorText(error, t) }))
+          if (isAbortError(error) || controller.signal.aborted) return
+          if (mountedRef.current) {
+            pushToast('error', t('library.importFailed', { name: file.name, reason: importErrorText(error, t, file.name) }))
           }
         }
         // Give React a chance to paint the progress indicator between large files.
         await new Promise<void>(resolve => { window.setTimeout(resolve, 0) })
       }
 
-      if (!mountedRef.current) return
+      if (!mountedRef.current || controller.signal.aborted) return
       const targetId = lastImportedId
       try {
         stateEpochRef.current += 1
@@ -1034,9 +1193,17 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
         if (mountedRef.current && !isAbortError(error)) pushToast('error', rpcErrorText(error, t))
       }
     } finally {
+      if (importAbortRef.current === controller) importAbortRef.current = null
       importingRef.current = false
       if (mountedRef.current) setImportState(null)
     }
+  }, [pushToast, t])
+
+  const handleCancelImport = React.useCallback(() => {
+    const controller = importAbortRef.current
+    if (!controller || controller.signal.aborted) return
+    controller.abort()
+    pushToast('info', t('library.importCancelled'))
   }, [pushToast, t])
 
   const handleFileInputChange = (event: React.ChangeEvent<HTMLInputElement>): void => {
@@ -1046,8 +1213,8 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
   }
 
   // ---------------------------------------------------------------- keyboard shortcuts (installed once)
-  const actionsRef = React.useRef({ goNext, goPrev, jumpToPage, captureSelection, hideSelection, clearNativeSelection })
-  actionsRef.current = { goNext, goPrev, jumpToPage, captureSelection, hideSelection, clearNativeSelection }
+  const actionsRef = React.useRef({ goNext, goPrev, jumpToPage, captureSelection, hideSelection, clearNativeSelection, hideHighlightEditor })
+  actionsRef.current = { goNext, goPrev, jumpToPage, captureSelection, hideSelection, clearNativeSelection, hideHighlightEditor }
 
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -1061,6 +1228,11 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
         if (ui.libraryOpen) { event.preventDefault(); setLibraryOpen(false); return }
         if (ui.narrow && ui.tocOpen) { event.preventDefault(); setTocOpen(false); return }
         if (ui.compact && ui.chatOpen) { event.preventDefault(); setChatOpen(false); return }
+        if (highlightEditorRef.current) {
+          event.preventDefault()
+          actions.hideHighlightEditor()
+          return
+        }
         if (selectionRef.current) {
           actions.hideSelection()
           actions.clearNativeSelection()
@@ -1131,6 +1303,9 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
   const bodyClass = `dshr-body${!narrow && tocCollapsed ? ' is-toc-collapsed' : ''}`
   const tocClass = `dshr-toc${narrow && tocOpen ? ' is-open' : ''}`
   const currentPageNumber = Math.min(pageCount, pageIndex + 1)
+  const editingHighlight = highlightEditor !== null && snapshot !== null
+    ? snapshot.highlights.find(item => item.id === highlightEditor.highlightId)
+    : undefined
 
   const toggleToc = (): void => {
     if (uiRef.current.narrow) setTocOpen(open => !open)
@@ -1151,7 +1326,7 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
         ref={fileInputRef}
         className="dshr-file-input"
         type="file"
-        accept=".epub,.md,.markdown"
+        accept=".epub,.md,.markdown,.pdf"
         multiple
         tabIndex={-1}
         aria-hidden="true"
@@ -1302,8 +1477,21 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
                 />
               ) : (
                 <>
-                  <div className="dshr-reader-scroll" ref={readerScrollRef} onScroll={handleReaderScroll} tabIndex={-1}>
-                    {activeBook && page && chapter ? (
+                  <div
+                    className={activeBook?.format === 'pdf' ? 'dshr-reader-scroll is-pdf' : 'dshr-reader-scroll'}
+                    ref={readerScrollRef}
+                    onScroll={handleReaderScroll}
+                    tabIndex={-1}
+                  >
+                    {activeBook && activeBook.format === 'pdf' ? (
+                      <PdfReader
+                        ref={pdfViewerRef}
+                        t={t}
+                        bookId={activeBook.id}
+                        pageIndex={pageIndex}
+                        pageCount={pageCount}
+                      />
+                    ) : activeBook && page && chapter ? (
                       <article className="dshr-paper" key={`${activeBook.id}:${page.index}`}>
                         <div className="dshr-paper-head">
                           <p className="dshr-eyebrow" title={chapterTitle || eyebrow}>{eyebrow}</p>
@@ -1316,6 +1504,10 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
                           quotes={snapshot.pendingReferences}
                           pageRef={pageRef}
                           onMouseUp={captureSelection}
+                          onHighlightClick={handleHighlightClick}
+                          highlightAriaLabel={t('hl.editLabel')}
+                          bookId={activeBook.id}
+                          assets={activeBook.assets ?? []}
                         />
                         <div className="dshr-page-end" aria-hidden="true">
                           <span /><span /><span />
@@ -1414,13 +1606,13 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
               sessions={sessions}
               sessionsLoading={sessionsLoading}
               hasBook={activeBookId !== null}
+              pdf={activeFormat === 'pdf'}
               modeBusy={modeBusy}
               bindBusy={bindBusy}
               creating={creating}
               sending={sending}
               cancelling={cancelling}
               refsBusy={refsBusy}
-              focusSignal={composerFocusSignal}
               onRefreshSessions={(manual) => { void refreshSessions(manual) }}
               onBind={handleBindSession}
               onCreateSession={handleCreateSession}
@@ -1459,7 +1651,7 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
         )}
       </div>
 
-      {selection !== null && snapshot !== null && activeBook !== null ? (
+      {selection !== null && snapshot !== null && activeBook !== null && activeBook.format !== 'pdf' ? (
         <SelectionToolbar
           selection={selection}
           busy={selectionBusy}
@@ -1468,6 +1660,18 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
           onCopy={handleCopySelection}
           onMark={handleMarkSelection}
           onQuote={handleQuoteSelection}
+        />
+      ) : null}
+
+      {highlightEditor !== null && editingHighlight !== undefined && activeBook?.format !== 'pdf' ? (
+        <HighlightToolbar
+          highlight={editingHighlight}
+          position={highlightEditor.position}
+          busy={highlightBusy}
+          t={t}
+          toolbarRef={highlightToolbarRef}
+          onColor={handleHighlightColor}
+          onDelete={handleHighlightDelete}
         />
       ) : null}
 
@@ -1484,6 +1688,9 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
               <span style={{ width: `${Math.max(5, (importState.current / Math.max(1, importState.total)) * 100)}%` }} />
             </div>
           </div>
+          <button type="button" className="dshr-btn dshr-btn--ghost dshr-btn--sm dshr-import-cancel" onClick={handleCancelImport}>
+            {t('library.importCancel')}
+          </button>
         </div>
       ) : null}
 

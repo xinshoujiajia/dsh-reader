@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import {
   ReaderError,
   createMarkdownBook,
+  createMarkdownBookWithAssets,
   getPage,
   paginateChapters,
   resolveLocation,
@@ -16,6 +17,7 @@ import { assertBookInvariants, sumChapterChars } from './helpers/invariants.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const sampleMarkdown = fs.readFileSync(path.resolve(here, '../../fixtures/sample.md'), 'utf8')
+const TINY_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
 
 function make(
   markdown: string,
@@ -410,10 +412,13 @@ describe('createMarkdownBook — inline text and block mapping', () => {
       ['list-item', 0, '第二步'],
       ['code', 0, 'const a = 1\n// 保留 # 与 ** 与 <标签>\n\nconsole.log(a)'],
       ['code', 0, 'indented line 1\nindented line 2'],
-      ['paragraph', 0, '列一 列二'],
-      ['paragraph', 0, '甲 乙'],
+      ['table', 0, '列一 列二 甲 乙'],
       ['paragraph', 0, '结尾段落。'],
     ])
+    const table = book.chapters[0].blocks.find((block) => block.type === 'table')
+    assert.ok(table)
+    assert.deepEqual(table.table, { rows: [['列一', '列二'], ['甲', '乙']], headerRows: 1 })
+    assert.equal(table.inline, undefined)
     assert.deepEqual(book.toc.map((entry) => [entry.title, entry.level, entry.offset]), [['标题 加粗 与 代码', 1, 0]])
     assertBookInvariants(book)
   })
@@ -504,6 +509,336 @@ describe('createMarkdownBook — inline text and block mapping', () => {
     assert.equal(book.chapters[0].text.includes('color: red'), false)
     assert.equal(/<\/?[a-z][^>]*>/i.test(book.chapters[0].text), false)
     assert.equal(book.chapters[0].text.includes('<!--'), false)
+    assertBookInvariants(book)
+  })
+})
+
+describe('createMarkdownBook — inline marks and rich nodes', () => {
+  it('keeps strong/emphasis/code/del/link runs and link destinations as typed inline nodes', () => {
+    const source = [
+      '# 标题 **粗** 与 `码`',
+      '',
+      '段落 **粗体**、*斜体*、~~删除~~、`代码`、[链接](https://example.com/a_b) 与 ![说明](pic.png)。',
+      '第二行 &amp; 实体和 \\*星\\*。',
+      '',
+      '***两者*** 以及 **粗 *斜* 体**。',
+    ].join('\n')
+    const book = make(source)
+    assert.equal(book.title, '标题 粗 与 码')
+    assert.equal(book.chapters.length, 1)
+    const [heading, paragraph, mixed] = book.chapters[0].blocks
+    assert.equal(heading.type, 'heading')
+    assert.deepEqual(heading.inline, [
+      { type: 'text', text: '标题' },
+      { type: 'text', text: ' 粗', marks: ['strong'] },
+      { type: 'text', text: ' 与' },
+      { type: 'text', text: ' 码', marks: ['code'] },
+    ])
+    assert.equal(paragraph.text, '段落 粗体、斜体、删除、代码、链接 与 说明。 第二行 & 实体和 *星*。')
+    assert.deepEqual(paragraph.inline, [
+      { type: 'text', text: '段落' },
+      { type: 'text', text: ' 粗体', marks: ['strong'] },
+      { type: 'text', text: '、' },
+      { type: 'text', text: '斜体', marks: ['emphasis'] },
+      { type: 'text', text: '、' },
+      { type: 'text', text: '删除', marks: ['del'] },
+      { type: 'text', text: '、' },
+      { type: 'text', text: '代码', marks: ['code'] },
+      { type: 'text', text: '、' },
+      { type: 'text', text: '链接', marks: ['link'], href: 'https://example.com/a_b' },
+      { type: 'text', text: ' 与' },
+      { type: 'text', text: ' 说明', marks: ['link'], href: 'pic.png' },
+      { type: 'text', text: '。 第二行 & 实体和 *星*。' },
+    ])
+    assert.equal(mixed.text, '两者 以及 粗 斜 体。')
+    assert.deepEqual(mixed.inline, [
+      { type: 'text', text: '两者', marks: ['emphasis', 'strong'] },
+      { type: 'text', text: ' 以及' },
+      { type: 'text', text: ' 粗', marks: ['strong'] },
+      { type: 'text', text: ' 斜', marks: ['strong', 'emphasis'] },
+      { type: 'text', text: ' 体', marks: ['strong'] },
+      { type: 'text', text: '。' },
+    ])
+    for (const block of book.chapters[0].blocks) {
+      assert.ok(block.inline)
+      assert.equal(block.inline.map((node) => node.text).join(''), block.text, 'inline text concatenation equals block.text')
+    }
+    assertBookInvariants(book)
+  })
+
+  it('carries link href together with nested strong/emphasis marks', () => {
+    const book = make('[**粗链接**](https://example.com) 和 [*斜链接*](https://example.com/b)')
+    const block = book.chapters[0].blocks[0]
+    assert.equal(block.type, 'paragraph')
+    assert.equal(block.text, '粗链接 和 斜链接')
+    assert.deepEqual(block.inline, [
+      { type: 'text', text: '粗链接', marks: ['link', 'strong'], href: 'https://example.com' },
+      { type: 'text', text: ' 和' },
+      { type: 'text', text: ' 斜链接', marks: ['link', 'emphasis'], href: 'https://example.com/b' },
+    ])
+    assertBookInvariants(book)
+  })
+})
+
+describe('createMarkdownBook — math formulas', () => {
+  it('projects inline $...$ with exactly one surrounding dollar on each side', () => {
+    const book = make('行内 $a^2 + b_1 * c$ 与 $x$ 结束。')
+    const paragraph = book.chapters[0].blocks[0]
+    assert.equal(paragraph.type, 'paragraph')
+    assert.equal(paragraph.text, '行内 $a^2 + b_1 * c$ 与 $x$ 结束。')
+    assert.equal(paragraph.text.includes('$$'), false, 'no doubled dollar around inline math')
+    assert.deepEqual(paragraph.inline, [
+      { type: 'text', text: '行内 ' },
+      { type: 'math', math: { format: 'tex', source: 'a^2 + b_1 * c', display: false }, text: '$a^2 + b_1 * c$' },
+      { type: 'text', text: ' 与 ' },
+      { type: 'math', math: { format: 'tex', source: 'x', display: false }, text: '$x$' },
+      { type: 'text', text: ' 结束。' },
+    ])
+    assertBookInvariants(book)
+  })
+
+  it('extracts single-line $$x$$ and multi-line display formulas with only their body as source', () => {
+    const book = make([
+      '# 展示公式',
+      '',
+      '$$E=mc^2$$',
+      '',
+      '$$',
+      'x+y',
+      '$$',
+      '',
+      '$$',
+      'a',
+      '+b',
+      '$$',
+    ].join('\n'))
+    const blocks = book.chapters[0].blocks
+    assert.deepEqual(blocks.map((block) => block.type), ['heading', 'math', 'math', 'math'])
+    const [single, multi, innerNewline] = blocks.slice(1)
+    assert.deepEqual(single.math, { format: 'tex', source: 'E=mc^2', display: true })
+    assert.equal(single.text, 'E=mc^2')
+    assert.equal(single.inline, undefined)
+    assert.deepEqual(multi.math, { format: 'tex', source: 'x+y', display: true })
+    assert.equal(multi.text, 'x+y')
+    assert.equal(multi.inline, undefined)
+    assert.deepEqual(innerNewline.math, { format: 'tex', source: 'a\n+b', display: true })
+    assert.equal(innerNewline.text, 'a +b', 'display projection collapses inner newlines')
+    for (const block of blocks.slice(1)) {
+      assert.equal(block.math?.source.includes('$$'), false, 'source never contains the closing delimiter')
+      assert.equal(block.math?.source.startsWith('$$'), false)
+    }
+    assertBookInvariants(book)
+  })
+
+  it('does not parse dollars inside code spans, fenced/indented code and escaped \\$', () => {
+    const source = [
+      '# 不解析的美元符号',
+      '',
+      '代码 `$not math$` 和 ``$$not$$`` 不解析。',
+      '',
+      '```tex',
+      '$$',
+      'x^2 $y$',
+      '$$',
+      '```',
+      '',
+      '    indented $not math$',
+      '',
+      '价格 \\$5 和 \\$x\\$ 与 $x$ 对比，未闭合的 $ 以及 $5 和 $6 也不是公式。',
+    ].join('\n')
+    const book = make(source)
+    const blocks = book.chapters[0].blocks
+    assert.deepEqual(blocks.map((block) => block.type), ['heading', 'paragraph', 'code', 'code', 'paragraph'])
+    const inlineCodeParagraph = blocks[1]
+    assert.equal(inlineCodeParagraph.text, '代码 $not math$ 和 $$not$$ 不解析。')
+    assert.deepEqual(inlineCodeParagraph.inline, [
+      { type: 'text', text: '代码' },
+      { type: 'text', text: ' $not math$', marks: ['code'] },
+      { type: 'text', text: ' 和' },
+      { type: 'text', text: ' $$not$$', marks: ['code'] },
+      { type: 'text', text: ' 不解析。' },
+    ])
+    assert.equal(inlineCodeParagraph.inline?.some((node) => node.type === 'math'), false)
+    assert.equal(blocks[2].type, 'code')
+    assert.equal(blocks[2].text, '$$\nx^2 $y$\n$$')
+    assert.equal(blocks[3].type, 'code')
+    assert.equal(blocks[3].text, 'indented $not math$')
+    const escaped = blocks[4]
+    assert.equal(escaped.type, 'paragraph')
+    assert.equal(escaped.text, '价格 $5 和 $x$ 与 $x$ 对比，未闭合的 $ 以及 $5 和 $6 也不是公式。')
+    assert.deepEqual(escaped.inline, [
+      { type: 'text', text: '价格 $5 和 $x$ 与 ' },
+      { type: 'math', math: { format: 'tex', source: 'x', display: false }, text: '$x$' },
+      { type: 'text', text: ' 对比，未闭合的 $ 以及 $5 和 $6 也不是公式。' },
+    ])
+    assert.deepEqual(
+      escaped.inline?.filter((node) => node.type === 'math').map((node) => (node.type === 'math' ? node.math.source : undefined)),
+      ['x'],
+      'only the unescaped $x$ parses as math',
+    )
+    assertBookInvariants(book)
+  })
+})
+
+describe('createMarkdownBook — data URI images and fallbacks', () => {
+  const dataUri = `data:image/png;base64,${TINY_PNG_BASE64}`
+
+  it('extracts data URI images into image blocks, inline image nodes and book.assets', () => {
+    const source = [
+      '# 图',
+      '',
+      `![小点](${dataUri})`,
+      '',
+      `前文 ![行内点](${dataUri}) 后文。`,
+      '',
+      `![重复](${dataUri})`,
+      '',
+      `![带标题](${dataUri} "标题文字")`,
+    ].join('\n')
+    const { book, assets } = createMarkdownBookWithAssets(
+      { id: 'image-md', sourceName: 'pictures.md', markdown: source, addedAt: 1700000000000 },
+    )
+    const pngBytes = new Uint8Array(Buffer.from(TINY_PNG_BASE64, 'base64'))
+    assert.equal(assets.length, 1, 'identical data URIs share one asset')
+    assert.equal(assets[0].id, 'asset-1')
+    assert.equal(assets[0].mediaType, 'image/png')
+    assert.equal(assets[0].width, 1)
+    assert.equal(assets[0].height, 1)
+    assert.deepEqual(assets[0].data, pngBytes)
+    assert.deepEqual(book.assets, [
+      { id: 'asset-1', mediaType: 'image/png', bytes: pngBytes.byteLength, width: 1, height: 1 },
+    ])
+    assert.equal(JSON.stringify(book).includes('data:image/png;base64'), false, 'data URIs are not kept in Book JSON')
+
+    const blocks = book.chapters[0].blocks
+    assert.deepEqual(blocks.map((block) => [block.type, block.text]), [
+      ['heading', '图'],
+      ['image', '小点'],
+      ['paragraph', '前文 行内点 后文。'],
+      ['image', '重复'],
+      ['image', '带标题'],
+    ])
+    assert.deepEqual(blocks[1].image, { assetId: 'asset-1', alt: '小点', width: 1, height: 1 })
+    assert.equal(blocks[1].inline, undefined)
+    assert.deepEqual(blocks[2].inline, [
+      { type: 'text', text: '前文 ' },
+      { type: 'image', image: { assetId: 'asset-1', alt: '行内点', width: 1, height: 1 }, text: '行内点' },
+      { type: 'text', text: ' 后文。' },
+    ])
+    assert.deepEqual(blocks[3].image, { assetId: 'asset-1', alt: '重复', width: 1, height: 1 })
+    assert.deepEqual(blocks[4].image, { assetId: 'asset-1', alt: '带标题', title: '标题文字', width: 1, height: 1 })
+    assert.equal(blocks[4].text, '带标题')
+    assertBookInvariants(book)
+  })
+
+  it('degrades external, relative and invalid data URI images to text without extracting assets', () => {
+    const source = [
+      '# 降级',
+      '',
+      '![外链图](https://example.com/a.png)',
+      '',
+      '![相对图](images/a.png)',
+      '',
+      '![坏数据图](data:image/png;base64,not-base64!!)',
+    ].join('\n')
+    const { book, assets } = createMarkdownBookWithAssets(
+      { id: 'fallback-md', sourceName: 'fallback.md', markdown: source, addedAt: 1 },
+    )
+    assert.deepEqual(assets, [])
+    assert.equal('assets' in book, false, 'a book without extracted images has no assets field')
+    const blocks = book.chapters[0].blocks
+    assert.deepEqual(blocks.map((block) => [block.type, block.text]), [
+      ['heading', '降级'],
+      ['paragraph', '外链图'],
+      ['paragraph', '相对图'],
+      ['paragraph', '坏数据图'],
+    ])
+    for (const block of blocks.slice(1)) {
+      assert.equal(block.image, undefined)
+      assert.equal(block.inline?.length, 1)
+      const node = block.inline?.[0]
+      assert.ok(node && node.type === 'text')
+      assert.deepEqual(node.marks, ['link'])
+    }
+    const hrefOf = (block: (typeof blocks)[number]): string | undefined => {
+      const node = block.inline?.[0]
+      return node && node.type === 'text' ? node.href : undefined
+    }
+    assert.equal(hrefOf(blocks[1]), 'https://example.com/a.png')
+    assert.equal(hrefOf(blocks[2]), 'images/a.png')
+    assert.equal(hrefOf(blocks[3]), 'data:image/png;base64,not-base64!!')
+    assertBookInvariants(book)
+  })
+})
+
+describe('createMarkdownBook — tables', () => {
+  it('emits one table block with rows, headerRows and a space-joined text projection', () => {
+    const source = [
+      '# 表',
+      '',
+      '| 左 | 中 | 右 |',
+      '| :-- | :-: | --: |',
+      '| **甲** | `乙` | [丙](https://e.com) |',
+      '| 丁 | | 己 |',
+      '',
+      '| 单列 |',
+      '| --- |',
+      '| 值 |',
+    ].join('\n')
+    const book = make(source)
+    const blocks = book.chapters[0].blocks
+    assert.deepEqual(blocks.map((block) => block.type), ['heading', 'table', 'table'])
+    const first = blocks[1]
+    assert.equal(first.text, '左 中 右 甲 乙 丙 丁 己')
+    assert.deepEqual(first.table, {
+      rows: [
+        ['左', '中', '右'],
+        ['甲', '乙', '丙'],
+        ['丁', '', '己'],
+      ],
+      headerRows: 1,
+    })
+    assert.equal(first.inline, undefined)
+    const second = blocks[2]
+    assert.equal(second.text, '单列 值')
+    assert.deepEqual(second.table, { rows: [['单列'], ['值']], headerRows: 1 })
+    assert.equal(second.inline, undefined)
+    assertBookInvariants(book)
+  })
+})
+
+describe('createMarkdownBook — list metadata', () => {
+  it('keeps ordered/unordered markers and one-based nesting depth per list item', () => {
+    const source = [
+      '# 列表',
+      '',
+      '3. 第三',
+      '4. 第四',
+      '   - 子甲',
+      '     1. 孙一',
+      '   - 子乙',
+      '5. 第五',
+      '',
+      '- 甲',
+      '  - 乙',
+      '    - 丙',
+    ].join('\n')
+    const book = make(source)
+    const items = book.chapters[0].blocks.filter((block) => block.type === 'list-item')
+    assert.deepEqual(
+      items.map((block) => [block.text, block.list]),
+      [
+        ['第三', { ordered: true, depth: 1, marker: '3.' }],
+        ['第四', { ordered: true, depth: 1, marker: '4.' }],
+        ['子甲', { ordered: false, depth: 2, marker: '•' }],
+        ['孙一', { ordered: true, depth: 3, marker: '1.' }],
+        ['子乙', { ordered: false, depth: 2, marker: '•' }],
+        ['第五', { ordered: true, depth: 1, marker: '5.' }],
+        ['甲', { ordered: false, depth: 1, marker: '•' }],
+        ['乙', { ordered: false, depth: 2, marker: '•' }],
+        ['丙', { ordered: false, depth: 3, marker: '•' }],
+      ],
+    )
     assertBookInvariants(book)
   })
 })

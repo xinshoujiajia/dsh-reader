@@ -127,7 +127,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
   const getState: ToolDefinitionLike = {
     name: 'reader_get_state',
     host: 'independent',
-    description: 'Get the shared DSH Reader state: active book, current page N/M, chapter, progress, pending quotes/highlights, and the full current page text. Use it first when the user refers to what they are reading. Never triggers a sync message.',
+    description: 'Get the shared DSH Reader state: active book, current page N/M, chapter, progress, pending quotes/highlights, and the full current page text. For fixed-layout PDF books the snapshot carries page metadata only (no currentPage text). Use it first when the user refers to what they are reading. Never triggers a sync message.',
     parameters: objectSchema({}),
     output: output(),
     async execute(rawArgs) {
@@ -151,7 +151,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
   const getToc: ToolDefinitionLike = {
     name: 'reader_get_toc',
     host: 'independent',
-    description: 'Get the table of contents of a book (defaults to the active book): entries with id, title, level, chapterIndex, offset, and pageIndex. Use an entry id with reader_goto tocId, or read its chapter with reader_read_chapter.',
+    description: 'Get the table of contents of a book (defaults to the active book): entries with id, title, level, chapterIndex, offset, and pageIndex. Use an entry id with reader_goto tocId, or read its chapter with reader_read_chapter. For fixed-layout PDFs this is the PDF outline, with chapterIndex -1 and the resolved pageIndex (unresolved entries keep pageIndex -1); PDFs have no text chapters.',
     parameters: objectSchema({ bookId: BOOK_ID_PROPERTY }),
     output: output(),
     async execute(rawArgs) {
@@ -163,7 +163,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
   const readChapter: ToolDefinitionLike = {
     name: 'reader_read_chapter',
     host: 'independent',
-    description: `Read a bounded slice of one chapter's plain text (defaults to the active book). Returns {bookId, chapterIndex, chapterTitle, offset, start, end, totalChars, text, truncated, nextOffset?, chapterFirstPage, chapterLastPage}. When truncated is true, call again with offset set to nextOffset to continue. ${DATA_NOT_INSTRUCTIONS}`,
+    description: `Read a bounded slice of one chapter's plain text (defaults to the active book). Returns {bookId, chapterIndex, chapterTitle, offset, start, end, totalChars, text, truncated, nextOffset?, chapterFirstPage, chapterLastPage}. When truncated is true, call again with offset set to nextOffset to continue. Fixed-layout PDFs have no text and return pdf-no-text. ${DATA_NOT_INSTRUCTIONS}`,
     parameters: objectSchema({
       bookId: BOOK_ID_PROPERTY,
       chapterIndex: { type: 'integer', description: 'Zero-based chapter index.' },
@@ -189,7 +189,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
   const readPage: ToolDefinitionLike = {
     name: 'reader_read_page',
     host: 'independent',
-    description: `Read one page of a book (defaults to the active book's current page). Returns {snapshot, page} where page includes the full page text, chapter title, chapter page range, startOffset/endOffset, and progress. Does not change the shared reading position. ${DATA_NOT_INSTRUCTIONS}`,
+    description: `Read one page of a book (defaults to the active book's current page). Returns {snapshot, page} where page includes the full page text, chapter title, chapter page range, startOffset/endOffset, and progress. Does not change the shared reading position. Fixed-layout PDFs have no text and return pdf-no-text; PDF pages are shared as rendered images by the reader UI. ${DATA_NOT_INSTRUCTIONS}`,
     parameters: objectSchema({
       bookId: BOOK_ID_PROPERTY,
       pageIndex: { type: 'integer', description: 'Zero-based global page index. Omit for the current page (for another book, defaults to its first page).' },
@@ -209,7 +209,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
   const getContext: ToolDefinitionLike = {
     name: 'reader_get_context',
     host: 'independent',
-    description: `Resolve a position range [start, end) in a chapter into the original quote with surrounding before/after text, chapter title, pageIndex, and chapter page range. Use this to understand a user's quote or a search hit instead of asking the user to paste text. Offsets are UTF-16 code units in the chapter plain text. ${DATA_NOT_INSTRUCTIONS}`,
+    description: `Resolve a position range [start, end) in a chapter into the original quote with surrounding before/after text, chapter title, pageIndex, and chapter page range. Use this to understand a user's quote or a search hit instead of asking the user to paste text. Offsets are UTF-16 code units in the chapter plain text. Fixed-layout PDFs have no text and return pdf-no-text. ${DATA_NOT_INSTRUCTIONS}`,
     parameters: objectSchema({
       bookId: BOOK_ID_PROPERTY,
       chapterIndex: { type: 'integer', description: 'Zero-based chapter index.' },
@@ -241,7 +241,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
   const search: ToolDefinitionLike = {
     name: 'reader_search',
     host: 'independent',
-    description: 'Search a book (defaults to the active book) for a literal, case-insensitive query. Returns bounded matches with chapterIndex, chapterTitle, start/end offsets, pageIndex, and a snippet; pass start/end to reader_get_context for fuller context, and the pageIndex to reader_goto to navigate. Does not move the reading position by itself.',
+    description: 'Search a book (defaults to the active book) for a literal, case-insensitive query. Returns bounded matches with chapterIndex, chapterTitle, start/end offsets, pageIndex, and a snippet; pass start/end to reader_get_context for fuller context, and the pageIndex to reader_goto to navigate. Does not move the reading position by itself. Fixed-layout PDFs have no text and return pdf-no-text.',
     parameters: objectSchema({
       query: { type: 'string', description: 'Non-empty literal search text.' },
       bookId: BOOK_ID_PROPERTY,
@@ -267,7 +267,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
   const goto: ToolDefinitionLike = {
     name: 'reader_goto',
     host: 'independent',
-    description: 'Move the shared DSH Reader position to a page, table-of-contents entry, or chapter (+ optional offset). Provide at least one of pageIndex (highest priority), tocId, or chapterIndex (optionally with offset). A different bookId switches the active book. Returns {snapshot, page}. This is a jump: it never sends a sync message, even in sync mode.',
+    description: 'Move the shared DSH Reader position to a page, table-of-contents entry, or chapter (+ optional offset). Provide at least one of pageIndex (highest priority), tocId, or chapterIndex (optionally with offset). A different bookId switches the active book. Returns {snapshot, page}. For fixed-layout PDFs only pageIndex and tocId are supported (page is PDF metadata with no text); chapterIndex/offset return pdf-no-text. This is a jump: it never sends a sync message, even in sync mode.',
     parameters: objectSchema({
       bookId: BOOK_ID_PROPERTY,
       pageIndex: { type: 'integer', description: 'Zero-based global page index (highest priority).' },
@@ -298,7 +298,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
 
   const turnPage: ToolDefinitionLike = {
     name: 'reader_turn_page',
-    description: 'Turn the active book one page forward or backward in the shared reader, as an agent action. Returns {snapshot, page, moved}; at the first/last page the position is unchanged, moved is false, and a message explains the boundary. Never sends a sync message to the session.',
+    description: 'Turn the active book one page forward or backward in the shared reader, as an agent action. Returns {snapshot, page, moved}; at the first/last page the position is unchanged, moved is false, and a message explains the boundary. Works for fixed-layout PDFs too (page is PDF metadata with no text). Never sends a sync message to the session.',
     host: 'independent',
     parameters: objectSchema({
       direction: { type: 'string', enum: ['next', 'prev'], description: '"next" for the following page, "prev" for the preceding page.' },
@@ -315,7 +315,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
   const listAnnotations: ToolDefinitionLike = {
     name: 'reader_list_annotations',
     host: 'independent',
-    description: 'List the shared reader annotations: pendingReferences (quotes selected in the sidebar and not yet sent) and persistent highlights. Optionally filter by bookId. Each item includes id, kind, bookId, chapterIndex, chapterTitle, pageIndex, start/end, quote, before, after, and createdAt. Read-only.',
+      description: 'List the shared reader annotations: pendingReferences (quotes selected in the sidebar and not yet sent) and persistent highlights. Optionally filter by bookId. Each item includes id, kind, bookId, chapterIndex, chapterTitle, pageIndex, start/end, quote, before, after, and createdAt; highlights also include color (yellow, green, blue, pink, or purple). For fixed-layout PDFs both lists are always empty (PDFs have no text quotes or highlights). Read-only.',
     parameters: objectSchema({ bookId: BOOK_ID_PROPERTY }),
     output: output(),
     async execute(rawArgs) {

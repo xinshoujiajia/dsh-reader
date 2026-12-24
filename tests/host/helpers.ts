@@ -7,7 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import JSZip from 'jszip'
-import type { ChatMessage, ChatSessionSummary, ChatSnapshot } from '../../src/shared/contracts.ts'
+import type { ChatMessage, ChatSessionSummary, ChatSnapshot, PdfPageImage } from '../../src/shared/contracts.ts'
 import { ReaderService } from '../../src/host/service.ts'
 import type { SessionBridge } from '../../src/host/session-bridge.ts'
 import { NEW_SESSION_TITLE } from '../../src/host/session-bridge.ts'
@@ -33,6 +33,7 @@ export interface FakeSession {
 export interface PromptCall {
   sessionId: string
   text: string
+  image?: PdfPageImage
 }
 
 /** In-memory implementation of the SessionBridge contract used by host tests. */
@@ -136,8 +137,8 @@ export class FakeSessionBridge implements SessionBridge {
     }
   }
 
-  async sendPrompt(sessionId: string, text: string): Promise<void> {
-    this.promptCalls.push({ sessionId, text })
+  async sendPrompt(sessionId: string, text: string, image?: PdfPageImage): Promise<void> {
+    this.promptCalls.push({ sessionId, text, ...(image === undefined ? {} : { image: { ...image } }) })
     if (this.failNextPrompt !== null) {
       const error = this.failNextPrompt
       this.failNextPrompt = null

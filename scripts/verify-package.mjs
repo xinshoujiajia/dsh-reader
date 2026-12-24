@@ -1,5 +1,5 @@
 // Verify the built DSH bundle before installation or release.
-import { readFile, stat, access } from 'node:fs/promises'
+import { readFile, readdir, stat, access } from 'node:fs/promises'
 import { constants as fsConstants } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -29,6 +29,28 @@ if (!pkg.engines?.dsh) fail('package.json lacks engines.dsh')
 
 await ensure('dist/index.js', 'Host bundle dist/index.js (run pnpm build)')
 await ensure('dist/client.js', 'Client bundle dist/client.js (run pnpm build)')
+await ensure('dist/pdfjs/worker.mjs', 'PDF.js worker dist/pdfjs/worker.mjs (run pnpm build)')
+if (typeof pkg.dependencies?.['pdfjs-dist'] !== 'string') fail('package.json must declare pdfjs-dist as a runtime dependency')
+for (const [dir, pattern, label] of [
+  ['cmaps', /\.bcmap$/i, 'CMaps'],
+  ['standard_fonts', /\.(pfb|ttf|otf|ttc)$/i, 'standard fonts'],
+  ['wasm', /\.wasm$/i, 'WASM decoders'],
+]) {
+  let entries = []
+  try {
+    entries = await readdir(path.join(root, 'dist', 'pdfjs', dir))
+  } catch {
+    fail(`missing PDF.js ${label} directory dist/pdfjs/${dir}`)
+    continue
+  }
+  if (!entries.some(name => pattern.test(name))) fail(`dist/pdfjs/${dir} contains no ${label}`)
+}
+try {
+  const worker = await stat(path.join(root, 'dist', 'pdfjs', 'worker.mjs'))
+  if (!worker.isFile() || worker.size < 100 * 1024) fail('dist/pdfjs/worker.mjs looks incomplete')
+} catch {
+  // The ensure() call above already reported the missing worker.
+}
 await ensure('cordis.patch.yml')
 await ensure('icon.svg')
 await ensure('locale/zh.json')

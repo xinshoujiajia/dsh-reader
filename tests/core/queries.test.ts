@@ -125,6 +125,32 @@ describe('summary, TOC and page accessors', () => {
     assert.deepEqual(Object.keys(summary).sort(), ['addedAt', 'author', 'chapterCount', 'format', 'id', 'pageCount', 'sourceName', 'title', 'totalChars'])
   })
 
+  it('summarizeBook reports a PDF book page count from pdf.pageCount with zero text chapters', () => {
+    const pdfBook: Book = {
+      schemaVersion: 1,
+      id: 'pdf-1',
+      title: 'PDF Book',
+      format: 'pdf',
+      sourceName: 'book.pdf',
+      addedAt: 42,
+      chapters: [],
+      toc: [],
+      pages: [],
+      totalChars: 0,
+      pdf: { pageCount: 7, outline: [{ title: 'Chapter', level: 1, pageIndex: 0 }] },
+    }
+    assert.deepEqual(summarizeBook(pdfBook), {
+      id: 'pdf-1',
+      title: 'PDF Book',
+      format: 'pdf',
+      sourceName: 'book.pdf',
+      addedAt: 42,
+      chapterCount: 0,
+      pageCount: 7,
+      totalChars: 0,
+    })
+  })
+
   it('getToc returns the reading-order TOC as copies', () => {
     const toc = getToc(mdBook)
     assert.deepEqual(toc, mdBook.toc)

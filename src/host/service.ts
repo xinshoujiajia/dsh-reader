@@ -5,17 +5,22 @@
 import { randomUUID } from 'node:crypto'
 import type {
   Book,
+  BookAsset,
   BookFormat,
   BookSummary,
   ChatSessionSummary,
   ChatSnapshot,
+  HighlightColor,
   PageTurnReason,
+  PdfMetadata,
+  PdfOutlineEntry,
+  PdfPageImage,
   ReaderSnapshot,
   ReadingMode,
   ReadingReference,
   ReferenceKind,
 } from '../shared/contracts.ts'
-import { READER_LIMITS } from '../shared/contracts.ts'
+import { DEFAULT_HIGHLIGHT_COLOR, HIGHLIGHT_COLORS, PDF_LIMITS, READER_LIMITS } from '../shared/contracts.ts'
 import {
   DEFAULT_CHARS_PER_PAGE,
   ReaderError,
@@ -23,18 +28,30 @@ import {
   errorCodeOf,
   locateInBook,
   pageDetailOf,
+  pageCountOf,
   parseBook,
   resolveContextOf,
   resolveReferenceRange,
   searchInBook,
   summarize,
   tocOf,
+  type ParsedBook,
 } from './core-adapter.ts'
 import { ReaderServiceError, errorShape } from './errors.ts'
-import { buildChatPrompt, buildSyncPrompt, buildSystemPromptText, type PromptReference } from './prompt.ts'
+import { buildChatPrompt, buildPdfChatPrompt, buildPdfSyncPrompt, buildSyncPrompt, type PromptReference } from './prompt.ts'
+import { validatePdfPageImage } from './pdf-image.ts'
+import { extractPdfMetadata, type ExtractedPdfMetadata } from './pdf-meta.ts'
 import type { SessionBridge } from './session-bridge.ts'
 import { clipText } from './session-bridge.ts'
-import { ReaderStore, isValidBookId, type BookSourceExt, type PersistedState } from './store.ts'
+import {
+  ReaderStore,
+  byteChunks,
+  isValidAssetId,
+  isValidBookId,
+  type BookSourceExt,
+  type PdfByteSource,
+  type PersistedState,
+} from './store.ts'
 import type {
   ReaderChapterSlice,
   ReaderContextResult,
@@ -44,7 +61,17 @@ import type {
   ReaderRangeInput,
   ReaderSearchMatch,
   ReaderTurnPageResult,
+  ReaderVisiblePage,
 } from './types.ts'
+
+/** Validate one of the five preset highlight colors; `undefined` means the default. */
+function highlightColorOf(value: unknown): HighlightColor {
+  if (value === undefined) return DEFAULT_HIGHLIGHT_COLOR
+  if (typeof value === 'string' && (HIGHLIGHT_COLORS as readonly string[]).includes(value)) {
+    return value as HighlightColor
+  }
+  throw new ReaderServiceError('highlight-color-invalid', `无效的标记颜色：${String(value)}（可选：${HIGHLIGHT_COLORS.join('、')}）`)
+}
 
 export interface ReaderServiceDeps {
   dataDir: string
@@ -58,6 +85,35 @@ export interface ReaderServiceDeps {
 }
 
 const MAX_SYNC_ERROR_CHARS = 500
+const PDF_NO_TEXT_MESSAGE = 'PDF 为固定版式页面，不提供文本读取或搜索，请通过页面图片共读。'
+
+function throwPdfNoText(): never {
+  throw new ReaderServiceError('pdf-no-text', PDF_NO_TEXT_MESSAGE)
+}
+
+/** Stable id for one PDF outline entry in tool results (`reader_get_toc` / `reader_goto`). */
+function pdfOutlineTocId(index: number): string {
+  return `pdf-toc-${index + 1}`
+}
+
+function pdfOutlineIndex(tocId: string): number | undefined {
+  const match = /^pdf-toc-(\d+)$/.exec(tocId)
+  if (!match) return undefined
+  const oneBased = Number(match[1])
+  return Number.isSafeInteger(oneBased) && oneBased >= 1 ? oneBased - 1 : undefined
+}
+
+function pdfPageDetail(book: Book, pageIndex: number): ReaderVisiblePage {
+  const pageCount = pageCountOf(book)
+  return {
+    format: 'pdf',
+    bookId: book.id,
+    bookTitle: book.title,
+    pageIndex,
+    pageCount,
+    progress: pageCount > 0 ? (pageIndex + 1) / pageCount : 0,
+  }
+}
 
 function isInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value)
@@ -129,6 +185,125 @@ export function parseImportFilename(value: unknown): { sourceName: string; forma
   )
 }
 
+/** Validate a `.pdf` upload filename and strip any directory part from the name. */
+export function parsePdfImportFilename(value: unknown): string {
+  if (typeof value !== 'string') throw new ReaderServiceError('invalid-filename', 'filename 必须是字符串')
+  const sourceName = (value.split(/[\\/]/).pop() ?? '').trim()
+  if (sourceName.length === 0 || sourceName === '.' || sourceName === '..') {
+    throw new ReaderServiceError('invalid-filename', 'filename 不能为空')
+  }
+  if (!/\.pdf$/i.test(sourceName)) {
+    const dot = sourceName.lastIndexOf('.')
+    const rawExt = dot >= 0 ? sourceName.slice(dot).toLowerCase() : ''
+    throw new ReaderServiceError(
+      'unsupported-format',
+      `不支持的文件类型「${rawExt || '无扩展名'}」，PDF 导入仅支持 .pdf`,
+    )
+  }
+  return sourceName
+}
+
+/** Selectable request body for `ReaderService.importPdf`: a web stream, async iterable, or bytes. */
+export interface ImportPdfInput {
+  filename: string
+  body: PdfByteSource | null
+  signal?: AbortSignal
+}
+
+const PDF_HEADER_SCAN_BYTES = 1024
+const PDF_MAGIC = Buffer.from('%PDF-', 'ascii')
+
+function pdfHeadBytes(chunks: readonly Uint8Array[]): Buffer {
+  const out = Buffer.allocUnsafe(PDF_HEADER_SCAN_BYTES)
+  let written = 0
+  for (const chunk of chunks) {
+    const take = Math.min(chunk.byteLength, PDF_HEADER_SCAN_BYTES - written)
+    if (take <= 0) break
+    out.set(chunk.subarray(0, take), written)
+    written += take
+  }
+  return out.subarray(0, written)
+}
+
+function ensurePdfMagic(head: Uint8Array): void {
+  const slice = Buffer.from(head.buffer, head.byteOffset, head.byteLength)
+  if (slice.indexOf(PDF_MAGIC) < 0) {
+    throw new ReaderServiceError('pdf-invalid', '不是有效的 PDF 文件（缺少 %PDF- 文件头）')
+  }
+}
+
+/**
+ * Pass upload chunks through while verifying the PDF header in the first
+ * 1024 bytes. At most 1024 bytes are held back until the header is decided.
+ */
+async function* validatePdfUpload(body: PdfByteSource, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
+  const buffered: Uint8Array[] = []
+  let bufferedBytes = 0
+  let decided = false
+  const iterator = byteChunks(body, signal)[Symbol.asyncIterator]()
+  try {
+    while (true) {
+      const next = await nextUploadChunk(iterator, signal)
+      if (next.done === true) break
+      const chunk = next.value
+      if (decided) {
+        yield chunk
+        continue
+      }
+      buffered.push(chunk)
+      bufferedBytes += chunk.byteLength
+      if (bufferedBytes >= PDF_HEADER_SCAN_BYTES) {
+        ensurePdfMagic(pdfHeadBytes(buffered))
+        decided = true
+        for (const part of buffered) yield part
+        buffered.length = 0
+      }
+    }
+    if (!decided) {
+      if (bufferedBytes === 0) throw new ReaderServiceError('import-empty', '文件内容为空')
+      ensurePdfMagic(pdfHeadBytes(buffered))
+      for (const part of buffered) yield part
+    }
+  } finally {
+    // Do not block an abort on a stalled source; byteChunks cancels a web stream via the signal.
+    void iterator.return?.(undefined).catch(() => undefined)
+  }
+}
+
+/** Await the next upload chunk, but stop promptly when the request signal aborts mid-stream. */
+function nextUploadChunk(
+  iterator: AsyncIterator<Uint8Array>,
+  signal?: AbortSignal,
+): Promise<IteratorResult<Uint8Array>> {
+  if (signal === undefined) return iterator.next()
+  if (signal.aborted) {
+    return Promise.reject(new ReaderServiceError('import-aborted', 'PDF 上传已取消'))
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      reject(new ReaderServiceError('import-aborted', 'PDF 上传已取消'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    iterator.next().then(
+      result => {
+        signal.removeEventListener('abort', onAbort)
+        if (settled) return
+        settled = true
+        resolve(result)
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort)
+        if (settled) return
+        settled = true
+        reject(error)
+      },
+    )
+  })
+}
+
 export class ReaderService {
   readonly deps: ReaderServiceDeps
   readonly store: ReaderStore
@@ -158,16 +333,9 @@ export class ReaderService {
     return this.store.workspaceDir
   }
 
-  /** Load persisted state and warm the active book cache. Safe to call repeatedly. */
+  /** Load persisted state. Safe to call repeatedly. */
   async init(): Promise<void> {
-    const state = await this.store.load()
-    if (state.activeBookId !== null) {
-      try {
-        await this.store.getBook(state.activeBookId)
-      } catch {
-        // A missing or corrupt book file is reported by snapshot/tools; it must not crash startup.
-      }
-    }
+    await this.store.load()
   }
 
   // ---------------------------------------------------------------------------
@@ -251,6 +419,19 @@ export class ReaderService {
     } catch {
       return base
     }
+    if (book.format === 'pdf') {
+      const pageCount = pageCountOf(book)
+      if (pageCount <= 0) return base
+      const pageIndex = Math.min(Math.max(state.pageIndex, 0), pageCount - 1)
+      return {
+        ...base,
+        pageIndex,
+        pageCount,
+        chapterIndex: null,
+        chapterTitle: book.title || '',
+        progress: (pageIndex + 1) / pageCount,
+      }
+    }
     if (book.pages.length === 0) return base
     const pageIndex = Math.min(Math.max(state.pageIndex, 0), book.pages.length - 1)
     let page: ReaderPageDetail
@@ -274,7 +455,10 @@ export class ReaderService {
       throw new ReaderServiceError('no-active-book', '当前没有打开的书；请先导入或打开一本书。')
     }
     const book = await this.store.getBook(state.activeBookId)
-    if (book.pages.length === 0) throw new ReaderServiceError('book-corrupt', '当前书籍没有任何页面')
+    if (book.pages.length === 0) {
+      if (book.format === 'pdf') throwPdfNoText()
+      throw new ReaderServiceError('book-corrupt', '当前书籍没有任何页面')
+    }
     const pageIndex = Math.min(Math.max(state.pageIndex, 0), book.pages.length - 1)
     return { book, pageIndex }
   }
@@ -424,14 +608,15 @@ export class ReaderService {
       }
       if (bookId === '') throw new ReaderServiceError('import-failed', '无法生成有效的书籍 ID')
       const addedAt = this.clock()
-      let book: Book
+      let parsed: ParsedBook
       try {
-        book = await parseBook({ id: bookId, sourceName, addedAt, format, data: bytes, charsPerPage: this.charsPerPage })
+        parsed = await parseBook({ id: bookId, sourceName, addedAt, format, data: bytes, charsPerPage: this.charsPerPage })
       } catch (error) {
         if (error instanceof ReaderServiceError) throw error
         const shape = errorShape(error, 'parse-error')
         throw new ReaderServiceError(shape.code, `导入失败：${shape.message}`)
       }
+      const { book, assets } = parsed
       const summary = summarize(book)
       summary.id = bookId
       summary.sourceName = sourceName
@@ -444,7 +629,10 @@ export class ReaderService {
         revision: state.revision + 1,
       }
       try {
+        // Book metadata first, then its asset bytes, source copy, and finally the committed state.
+        // Any failure removes everything already written for this id; state.json was not touched yet.
         await this.store.putBook(book)
+        await this.store.putAssets(bookId, assets)
         await this.store.putSource(bookId, ext, bytes)
         await this.store.commit(next)
       } catch (error) {
@@ -453,6 +641,115 @@ export class ReaderService {
       }
       return { book: { ...summary }, snapshot: await this.snapshotOf(next) }
     })
+  }
+
+  private normalizePdfUploadError(error: unknown, signal?: AbortSignal): never {
+    if (error instanceof ReaderServiceError) throw error
+    const name = error instanceof Error ? error.name : ''
+    if (signal?.aborted === true || name === 'AbortError') {
+      throw new ReaderServiceError('import-aborted', 'PDF 上传已取消')
+    }
+    const code = (error as { code?: unknown } | null)?.code
+    const filesystemCodes = new Set([
+      'EACCES', 'EDQUOT', 'EIO', 'EMFILE', 'ENAMETOOLONG', 'ENFILE', 'ENOENT', 'ENOSPC', 'EROFS',
+    ])
+    if (typeof code === 'string' && filesystemCodes.has(code)) {
+      throw new ReaderServiceError('storage-error', `保存 PDF 上传内容失败：${errorShape(error, 'storage-error').message}`)
+    }
+    throw new ReaderServiceError('import-failed', `PDF 上传失败：${errorShape(error, 'import-failed').message}`)
+  }
+
+  /**
+   * Stream one uploaded PDF into the reader data directory, extract metadata
+   * with pdfjs-dist, and commit it as a fixed-layout book. The upload is never
+   * buffered as a whole in this service and there is no product file-size cap.
+   * Any failure (invalid/encrypted PDF, aborted upload, storage error) removes
+   * the temporary file and leaves state untouched.
+   */
+  async importPdf(input: ImportPdfInput): Promise<{ book: BookSummary; snapshot: ReaderSnapshot }> {
+    const sourceName = parsePdfImportFilename(input?.filename)
+    if (input?.body === null || input?.body === undefined) {
+      throw new ReaderServiceError('import-empty', '文件内容为空')
+    }
+    let tempPath: string | null = null
+    try {
+      let uploaded: { tempPath: string; bytes: number }
+      try {
+        uploaded = await this.store.writePdfTempStream(validatePdfUpload(input.body, input.signal), {
+          ...(input.signal === undefined ? {} : { signal: input.signal }),
+        })
+      } catch (error) {
+        this.normalizePdfUploadError(error, input.signal)
+      }
+      tempPath = uploaded.tempPath
+      let metadata: ExtractedPdfMetadata
+      try {
+        metadata = await extractPdfMetadata(tempPath)
+      } catch (error) {
+        if (error instanceof ReaderServiceError) throw error
+        throw new ReaderServiceError('pdf-invalid', `无法解析 PDF 文件：${errorShape(error, 'pdf-invalid').message}`)
+      }
+      const pdf: PdfMetadata = {
+        pageCount: metadata.pageCount,
+        outline: metadata.outline,
+        ...(metadata.outlineTruncated === true ? { outlineTruncated: true } : {}),
+      }
+      const fallbackTitle = sourceName.replace(/\.pdf$/i, '').trim().slice(0, PDF_LIMITS.maxTitleChars) || 'PDF'
+      const title = metadata.title ?? fallbackTitle
+      const author = metadata.author
+      const pathBeforeCommit = tempPath
+      return await this.mutate(async state => {
+        let bookId = ''
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const candidate = this.randomId()
+          if (isValidBookId(candidate) && !state.books.some(book => book.id === candidate)) {
+            bookId = candidate
+            break
+          }
+        }
+        if (bookId === '') throw new ReaderServiceError('import-failed', '无法生成有效的书籍 ID')
+        const addedAt = this.clock()
+        const book: Book = {
+          schemaVersion: 1,
+          id: bookId,
+          title,
+          ...(author === undefined ? {} : { author }),
+          format: 'pdf',
+          sourceName,
+          addedAt,
+          chapters: [],
+          toc: [],
+          pages: [],
+          totalChars: 0,
+          pdf,
+        }
+        const summary = summarize(book)
+        summary.id = bookId
+        summary.sourceName = sourceName
+        summary.addedAt = addedAt
+        const hasActive = state.activeBookId !== null && state.books.some(entry => entry.id === state.activeBookId)
+        const next: PersistedState = {
+          ...state,
+          books: [...state.books, summary],
+          ...(hasActive ? {} : { activeBookId: bookId, pageIndex: 0 }),
+          revision: state.revision + 1,
+        }
+        try {
+          // Source PDF first (atomic rename from the upload temp), then its small Book JSON, then state.
+          // Any failure removes everything already written for this id; state.json was not touched yet.
+          await this.store.commitPdfSource(bookId, pathBeforeCommit)
+          tempPath = null
+          await this.store.putBook(book)
+          await this.store.commit(next)
+        } catch (error) {
+          await this.store.removeBookFiles(bookId).catch(() => undefined)
+          throw new ReaderServiceError('storage-error', `保存 PDF 书籍失败：${errorShape(error).message}`)
+        }
+        return { book: { ...summary }, snapshot: await this.snapshotOf(next) }
+      })
+    } finally {
+      if (tempPath !== null) await this.store.discardTempSource(tempPath).catch(() => undefined)
+    }
   }
 
   async deleteBook(bookId: string): Promise<ReaderSnapshot> {
@@ -481,6 +778,105 @@ export class ReaderService {
     })
   }
 
+  /** Bounded PDF metadata (page count + outline) for one PDF book. */
+  async getPdfMeta(bookId?: string): Promise<{
+    bookId: string
+    title: string
+    pageCount: number
+    outline: PdfOutlineEntry[]
+    outlineTruncated?: boolean
+  }> {
+    return this.read(async state => {
+      const id = this.resolveBookId(state, bookId)
+      const book = await this.store.getBook(id)
+      if (book.format !== 'pdf' || book.pdf === undefined) {
+        throw new ReaderServiceError('not-pdf-book', `书籍 ${id} 不是 PDF`)
+      }
+      return {
+        bookId: id,
+        title: book.title,
+        pageCount: book.pdf.pageCount,
+        outline: book.pdf.outline.map(entry => ({ ...entry })),
+        ...(book.pdf.outlineTruncated === true ? { outlineTruncated: true } : {}),
+      }
+    })
+  }
+
+  /**
+   * Size of one tracked PDF book's stored source. Unknown ids, non-PDF books
+   * and missing/empty source files all resolve to undefined (the route answers 404).
+   */
+  async getPdfSourceInfo(bookId: string): Promise<{ bookId: string; size: number } | undefined> {
+    if (!isValidBookId(bookId)) return undefined
+    return this.read(async state => {
+      if (!state.books.some(entry => entry.id === bookId)) return undefined
+      let book: Book
+      try {
+        book = await this.store.getBook(bookId)
+      } catch (error) {
+        if (error instanceof ReaderServiceError && (error.code === 'book-not-found' || error.code === 'book-corrupt')) {
+          return undefined
+        }
+        throw error
+      }
+      if (book.format !== 'pdf' || book.pdf === undefined) return undefined
+      const info = await this.store.statPdfSource(bookId)
+      if (info === undefined) return undefined
+      return { bookId, size: info.size }
+    })
+  }
+
+  /**
+   * Open an inclusive byte range `[start, end]` of a tracked PDF book's source
+   * as a web ReadableStream. The route has already parsed and clamped the range.
+   */
+  async getPdfRange(bookId: string, start: number, end: number): Promise<ReadableStream<Uint8Array>> {
+    if (!isValidBookId(bookId) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+      throw new ReaderServiceError('range-not-satisfiable', '无效的字节范围')
+    }
+    await this.read(async state => {
+      const summary = state.books.find(entry => entry.id === bookId)
+      if (summary === undefined || summary.format !== 'pdf') {
+        throw new ReaderServiceError('pdf-not-found', 'PDF 文件不存在')
+      }
+    })
+    try {
+      return await this.store.createPdfReadStream(bookId, start, end)
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        throw new ReaderServiceError('pdf-not-found', 'PDF 文件不存在')
+      }
+      throw new ReaderServiceError('storage-error', `无法读取 PDF 文件：${errorShape(error).message}`)
+    }
+  }
+
+  /**
+   * Resolve one image asset of a known book for the static asset route.
+   * The id must be listed in `book.assets`; bytes are read from the store's own
+   * asset directory, never from a caller-supplied path. Unknown or malformed
+   * books/assets resolve to undefined (the route answers 404).
+   */
+  async getAsset(bookId: string, assetId: string): Promise<{ asset: BookAsset; bytes: Uint8Array } | undefined> {
+    if (!isValidBookId(bookId) || !isValidAssetId(assetId)) return undefined
+    return this.read(async state => {
+      if (!state.books.some(book => book.id === bookId)) return undefined
+      let book: Book
+      try {
+        book = await this.store.getBook(bookId)
+      } catch (error) {
+        if (error instanceof ReaderServiceError && error.code === 'book-not-found') return undefined
+        throw error
+      }
+      // Books imported before image support have no `assets` field at all.
+      const asset = (book.assets ?? []).find(item => item.id === assetId)
+      if (asset === undefined) return undefined
+      const bytes = await this.store.readAsset(bookId, assetId)
+      if (bytes === undefined) return undefined
+      return { asset: { ...asset }, bytes }
+    })
+  }
+
   async openBook(bookId: string): Promise<ReaderSnapshot> {
     return this.mutate(async state => {
       if (typeof bookId !== 'string' || bookId.trim().length === 0) {
@@ -488,7 +884,7 @@ export class ReaderService {
       }
       const id = this.resolveBookId(state, bookId)
       const book = await this.store.getBook(id)
-      if (book.pages.length === 0) throw new ReaderServiceError('book-corrupt', `书籍 ${id} 没有任何页面`)
+      if (pageCountOf(book) === 0) throw new ReaderServiceError('book-corrupt', `书籍 ${id} 没有任何页面`)
       if (state.activeBookId === id) return this.snapshotOf(state)
       // A sync record belongs to the previous book's pagination; never show it under another book.
       const next: PersistedState = { ...state, activeBookId: id, pageIndex: 0, lastSync: null, revision: state.revision + 1 }
@@ -518,7 +914,7 @@ export class ReaderService {
    * +1 page change, an active bound session, and a real page change trigger
    * the next-page sync prompt. Everything else only persists the position.
    */
-  async page(input: { pageIndex: number; reason: PageTurnReason }): Promise<{ snapshot: ReaderSnapshot }> {
+  async page(input: { pageIndex: number; reason: PageTurnReason; pageImage?: PdfPageImage }): Promise<{ snapshot: ReaderSnapshot }> {
     const reason = input.reason
     if (reason !== 'next' && reason !== 'prev' && reason !== 'jump') {
       throw new ReaderServiceError('invalid-argument', 'reason 必须是 "next"、"prev" 或 "jump"')
@@ -528,6 +924,63 @@ export class ReaderService {
     }
     const pageIndex = input.pageIndex
     return this.mutate(async state => {
+      if (state.activeBookId === null) {
+        throw new ReaderServiceError('no-active-book', '当前没有打开的书；请先导入或打开一本书。')
+      }
+      const activeBook = await this.store.getBook(state.activeBookId)
+      if (activeBook.format === 'pdf') {
+        const pdfPageCount = pageCountOf(activeBook)
+        if (pdfPageCount <= 0) throw new ReaderServiceError('book-corrupt', '当前 PDF 没有任何页面')
+        if (pageIndex < 0 || pageIndex >= pdfPageCount) {
+          throw new ReaderServiceError('page-invalid', `页码 ${pageIndex} 超出范围：有效页码为 0–${pdfPageCount - 1}`)
+        }
+        if (pageIndex === state.pageIndex) {
+          return { snapshot: await this.snapshotOf(state) }
+        }
+        const oldPageIndex = state.pageIndex
+        // Persist the new position first so a slow or failing sync never rolls it back.
+        // Non-sync moves keep the previous lastSync record, matching the text-book behavior.
+        const moved: PersistedState = { ...state, pageIndex, revision: state.revision + 1 }
+        await this.store.commit(moved)
+
+        const shouldSync = moved.mode === 'sync'
+          && reason === 'next'
+          && pageIndex === oldPageIndex + 1
+          && moved.sessionId !== null
+        if (!shouldSync) {
+          return { snapshot: await this.snapshotOf(moved) }
+        }
+
+        // Fixed-layout PDF sync: send the rendered target page image, never page text.
+        const sessionId = moved.sessionId as string
+        let record: PersistedState['lastSync']
+        try {
+          if (input.pageImage === undefined || input.pageImage === null) {
+            throw new ReaderServiceError(
+              'pdf-image-required',
+              'PDF 同步失败：缺少当前页图片，未发送纯文本消息。请等待页面渲染完成后重试。',
+            )
+          }
+          const pageImage = validatePdfPageImage(input.pageImage)
+          const prompt = buildPdfSyncPrompt({
+            bookTitle: activeBook.title,
+            pageIndex,
+            pageCount: pdfPageCount,
+          })
+          await this.bridge.sendPrompt(sessionId, prompt, pageImage)
+          record = { pageIndex, at: this.clock(), status: 'sent' }
+        } catch (error) {
+          record = {
+            pageIndex,
+            at: this.clock(),
+            status: 'failed',
+            message: clipText(errorShape(error).message, MAX_SYNC_ERROR_CHARS),
+          }
+        }
+        const next: PersistedState = { ...moved, lastSync: record, revision: moved.revision + 1 }
+        await this.store.commit(next)
+        return { snapshot: await this.snapshotOf(next) }
+      }
       const { book } = await this.requireActiveBook(state)
       const pageCount = book.pages.length
       if (pageIndex < 0 || pageIndex >= pageCount) {
@@ -576,7 +1029,7 @@ export class ReaderService {
 
   private async addAnnotation(
     kind: ReferenceKind,
-    input: ReaderRangeInput,
+    input: ReaderRangeInput & { color?: HighlightColor },
   ): Promise<{ reference: ReadingReference; snapshot: ReaderSnapshot }> {
     if (typeof input !== 'object' || input === null) {
       throw new ReaderServiceError('invalid-argument', '无效的引用参数')
@@ -593,6 +1046,8 @@ export class ReaderService {
         `引用范围过长（${end - start} 字符），上限为 ${READER_LIMITS.maxReferenceChars} 字符`,
       )
     }
+    // Only highlights carry a color. Reject anything outside the five presets.
+    const color = kind === 'highlight' ? highlightColorOf(input.color) : undefined
     return this.mutate(async state => {
       const bookId = this.resolveBookId(state, input.bookId)
       const book = await this.store.getBook(bookId)
@@ -627,6 +1082,7 @@ export class ReaderService {
         quote: resolved.quote,
         before: resolved.before,
         after: resolved.after,
+        ...(color === undefined ? {} : { color }),
       }
       const next: PersistedState = kind === 'quote'
         ? { ...state, pendingReferences: [...state.pendingReferences, reference], revision: state.revision + 1 }
@@ -647,15 +1103,39 @@ export class ReaderService {
     return this.addAnnotation('quote', whitelisted)
   }
 
-  async addHighlight(input: ReaderRangeInput): Promise<{ highlight: ReadingReference; snapshot: ReaderSnapshot }> {
-    const whitelisted: ReaderRangeInput = {
+  async addHighlight(input: ReaderRangeInput & { color?: HighlightColor }): Promise<{ highlight: ReadingReference; snapshot: ReaderSnapshot }> {
+    const whitelisted: ReaderRangeInput & { color?: HighlightColor } = {
       ...(typeof input?.bookId === 'string' ? { bookId: input.bookId } : {}),
       chapterIndex: input?.chapterIndex,
       start: input?.start,
       end: input?.end,
+      ...(input?.color === undefined ? {} : { color: input.color }),
     }
     const result = await this.addAnnotation('highlight', whitelisted)
     return { highlight: result.reference, snapshot: result.snapshot }
+  }
+
+  /** Recolor one existing highlight. Unknown IDs and non-preset colors are rejected. */
+  async setHighlightColor(input: { id: string; color: HighlightColor }): Promise<{ highlight: ReadingReference; snapshot: ReaderSnapshot }> {
+    if (typeof input?.id !== 'string' || input.id.length === 0) {
+      throw new ReaderServiceError('highlight-not-found', '高亮 ID 不能为空')
+    }
+    const color = highlightColorOf(input?.color)
+    return this.mutate(async state => {
+      const index = state.highlights.findIndex(ref => ref.id === input.id)
+      if (index < 0) {
+        throw new ReaderServiceError('highlight-not-found', `高亮不存在：${input.id}`)
+      }
+      const existing = state.highlights[index]!
+      if ((existing.color ?? DEFAULT_HIGHLIGHT_COLOR) === color) {
+        return { highlight: { ...existing, color }, snapshot: await this.snapshotOf(state) }
+      }
+      const updated: ReadingReference = { ...existing, color }
+      const highlights = state.highlights.map((ref, at) => (at === index ? updated : ref))
+      const next: PersistedState = { ...state, highlights, revision: state.revision + 1 }
+      await this.store.commit(next)
+      return { highlight: { ...updated }, snapshot: await this.snapshotOf(next) }
+    })
   }
 
   async removeReference(id: string): Promise<{ snapshot: ReaderSnapshot }> {
@@ -708,7 +1188,7 @@ export class ReaderService {
    * real session first when unbound). Quotes are re-resolved from positions at
    * send time. Pending references are consumed only after the bridge accepts.
    */
-  async sendMessage(input: { text: string; referenceIds?: string[] }): Promise<{
+  async sendMessage(input: { text: string; referenceIds?: string[]; pageImage?: PdfPageImage }): Promise<{
     snapshot: ReaderSnapshot
     chat: ChatSnapshot
     sent: boolean
@@ -731,60 +1211,94 @@ export class ReaderService {
       requestedIds = [...new Set(input.referenceIds)]
     }
     return this.mutate(async state => {
-      const pending = state.pendingReferences
-      let selected: ReadingReference[]
-      if (requestedIds === undefined) {
-        selected = [...pending]
-      } else {
-        const byId = new Map(pending.map(ref => [ref.id, ref]))
-        selected = []
-        for (const id of requestedIds) {
-          const ref = byId.get(id)
-          if (ref === undefined) {
-            throw new ReaderServiceError('invalid-reference-id', `引用不存在或尚未加入待发送列表：${id}`)
-          }
-          selected.push(ref)
-        }
-      }
-
-      // Re-resolve every selected quote from its book + position range right now.
-      const promptReferences: PromptReference[] = []
-      for (const ref of selected) {
-        const refBook = await this.store.getBook(ref.bookId)
-        let resolved
-        try {
-          resolved = resolveReferenceRange(
-            refBook,
-            { chapterIndex: ref.chapterIndex, start: ref.start, end: ref.end },
-            { before: READER_LIMITS.defaultContextChars, after: READER_LIMITS.defaultContextChars },
-          )
-        } catch (error) {
-          const shape = errorShape(error, 'range-invalid')
-          throw new ReaderServiceError(shape.code, `无法解析引用 ${ref.id}：${shape.message}`)
-        }
-        promptReferences.push({ ...resolved, bookTitle: refBook.title })
-      }
-
-      const snapshotBefore = await this.snapshotOf(state)
       let activeBook: Book | null = null
-      let activePage: ReaderPageDetail | null = null
       if (state.activeBookId !== null) {
         try {
-          const { book, pageIndex } = await this.requireActiveBook(state)
-          activeBook = book
-          activePage = pageDetailOf(book, pageIndex)
+          activeBook = await this.store.getBook(state.activeBookId)
         } catch {
           activeBook = null
-          activePage = null
         }
       }
-      const prompt = buildChatPrompt({
-        snapshot: snapshotBefore,
-        book: activeBook,
-        page: activePage,
-        references: promptReferences,
-        userText: text,
-      })
+      const isPdf = activeBook !== null && activeBook.format === 'pdf'
+      let selected: ReadingReference[] = []
+      let prompt: string
+      let pageImage: PdfPageImage | undefined
+
+      if (isPdf) {
+        const book = activeBook as Book
+        const pdfPageCount = pageCountOf(book)
+        if (pdfPageCount <= 0) throw new ReaderServiceError('book-corrupt', '当前 PDF 没有任何页面')
+        // PDF is fixed-layout: no page text and no pending references. The page
+        // image is mandatory; never fall back to sending a text-only question.
+        if (input.pageImage === undefined || input.pageImage === null) {
+          throw new ReaderServiceError(
+            'pdf-image-required',
+            'PDF 为固定版式页面，发送消息必须附带当前页图片；请等待页面渲染完成后重试。',
+          )
+        }
+        pageImage = validatePdfPageImage(input.pageImage)
+        const pageIndex = Math.min(Math.max(state.pageIndex, 0), pdfPageCount - 1)
+        prompt = buildPdfChatPrompt({
+          bookTitle: book.title,
+          pageIndex,
+          pageCount: pdfPageCount,
+          userText: text,
+        })
+      } else {
+        const pending = state.pendingReferences
+        if (requestedIds === undefined) {
+          selected = [...pending]
+        } else {
+          const byId = new Map(pending.map(ref => [ref.id, ref]))
+          selected = []
+          for (const id of requestedIds) {
+            const ref = byId.get(id)
+            if (ref === undefined) {
+              throw new ReaderServiceError('invalid-reference-id', `引用不存在或尚未加入待发送列表：${id}`)
+            }
+            selected.push(ref)
+          }
+        }
+
+        // Re-resolve every selected quote from its book + position range right now.
+        const promptReferences: PromptReference[] = []
+        for (const ref of selected) {
+          const refBook = await this.store.getBook(ref.bookId)
+          let resolved
+          try {
+            resolved = resolveReferenceRange(
+              refBook,
+              { chapterIndex: ref.chapterIndex, start: ref.start, end: ref.end },
+              { before: READER_LIMITS.defaultContextChars, after: READER_LIMITS.defaultContextChars },
+            )
+          } catch (error) {
+            const shape = errorShape(error, 'range-invalid')
+            throw new ReaderServiceError(shape.code, `无法解析引用 ${ref.id}：${shape.message}`)
+          }
+          promptReferences.push({ ...resolved, bookTitle: refBook.title })
+        }
+
+        const snapshotBefore = await this.snapshotOf(state)
+        let activeBookForPrompt: Book | null = null
+        let activePage: ReaderPageDetail | null = null
+        if (state.activeBookId !== null) {
+          try {
+            const { book, pageIndex } = await this.requireActiveBook(state)
+            activeBookForPrompt = book
+            activePage = pageDetailOf(book, pageIndex)
+          } catch {
+            activeBookForPrompt = null
+            activePage = null
+          }
+        }
+        prompt = buildChatPrompt({
+          snapshot: snapshotBefore,
+          book: activeBookForPrompt,
+          page: activePage,
+          references: promptReferences,
+          userText: text,
+        })
+      }
 
       let sessionId = state.sessionId
       let bindingChanged = false
@@ -801,7 +1315,7 @@ export class ReaderService {
       }
 
       try {
-        await this.bridge.sendPrompt(sessionId, prompt)
+        await this.bridge.sendPrompt(sessionId, prompt, pageImage)
       } catch (error) {
         // Keep pending references untouched. If a new session was created, keep its binding durable.
         if (bindingChanged) {
@@ -811,7 +1325,11 @@ export class ReaderService {
             // The original send failure is the error the caller needs.
           }
         }
-        throw new ReaderServiceError('send-failed', `发送消息失败：${errorShape(error).message}`)
+        const shape = errorShape(error)
+        if (shape.code === 'image-unsupported' || shape.code === 'attachment-invalid') {
+          throw new ReaderServiceError(shape.code, shape.message)
+        }
+        throw new ReaderServiceError('send-failed', `发送消息失败：${shape.message}`)
       }
 
       const consumed = new Set(selected.map(ref => ref.id))
@@ -853,36 +1371,15 @@ export class ReaderService {
   // Agent-facing operations (same service, same state)
   // ---------------------------------------------------------------------------
 
-  /** Text for the dynamic system-prompt section; synchronous, evaluated per assembly. */
-  getSystemPromptText(): string {
-    const state = this.store.peek()
-    if (state === null || state.activeBookId === null) return ''
-    const book = this.store.getCachedBook(state.activeBookId)
-    if (book === undefined || book.pages.length === 0) return ''
-    try {
-      const pageIndex = Math.min(Math.max(state.pageIndex, 0), book.pages.length - 1)
-      const page = pageDetailOf(book, pageIndex)
-      const base = this.baseSnapshot(state)
-      const snapshot: ReaderSnapshot = {
-        ...base,
-        pageIndex: page.pageIndex,
-        pageCount: page.pageCount,
-        chapterIndex: page.chapterIndex,
-        chapterTitle: page.chapterTitle,
-        progress: page.progress,
-      }
-      return buildSystemPromptText({ snapshot, book, page })
-    } catch {
-      return ''
-    }
-  }
-
   async agentState(): Promise<{ snapshot: ReaderSnapshot; currentPage?: ReaderPageDetail }> {
     return this.read(async state => {
       const snapshot = await this.snapshotOf(state)
       if (state.activeBookId === null) return { snapshot }
       try {
-        const { book, pageIndex } = await this.requireActiveBook(state)
+        const book = await this.store.getBook(state.activeBookId)
+        // Fixed-layout PDFs have no page text; the snapshot carries page metadata only.
+        if (book.format === 'pdf') return { snapshot }
+        const { pageIndex } = await this.requireActiveBook(state)
         return { snapshot, currentPage: pageDetailOf(book, pageIndex) }
       } catch {
         return { snapshot }
@@ -901,6 +1398,19 @@ export class ReaderService {
     return this.read(async state => {
       const id = this.resolveBookId(state, bookId)
       const book = await this.store.getBook(id)
+      if (book.format === 'pdf') {
+        // Existing TocEntry shape for PDF outlines: no text chapters (chapterIndex -1)
+        // and the resolved pageIndex; unresolved entries keep pageIndex -1.
+        const toc = (book.pdf?.outline ?? []).map((entry, index) => ({
+          id: pdfOutlineTocId(index),
+          title: entry.title,
+          level: entry.level,
+          chapterIndex: -1,
+          offset: 0,
+          pageIndex: entry.pageIndex,
+        }))
+        return { bookId: id, title: book.title, toc }
+      }
       return { bookId: id, title: book.title, toc: tocOf(book) }
     })
   }
@@ -918,6 +1428,7 @@ export class ReaderService {
     return this.read(async state => {
       const id = this.resolveBookId(state, input.bookId)
       const book = await this.store.getBook(id)
+      if (book.format === 'pdf') throwPdfNoText()
       return chapterSliceOf(book, chapterIndex, offset, limit)
     })
   }
@@ -931,6 +1442,7 @@ export class ReaderService {
     return this.read(async state => {
       const id = this.resolveBookId(state, input?.bookId)
       const book = await this.store.getBook(id)
+      if (book.format === 'pdf') throwPdfNoText()
       if (book.pages.length === 0) throw new ReaderServiceError('book-corrupt', `书籍 ${id} 没有任何页面`)
       let pageIndex: number
       if (requestedPage === undefined) {
@@ -968,6 +1480,7 @@ export class ReaderService {
     return this.read(async state => {
       const id = this.resolveBookId(state, input.bookId)
       const book = await this.store.getBook(id)
+      if (book.format === 'pdf') throwPdfNoText()
       return resolveContextOf(book, { chapterIndex, start, end }, { before, after })
     })
   }
@@ -993,6 +1506,7 @@ export class ReaderService {
     return this.read(async state => {
       const id = this.resolveBookId(state, input.bookId)
       const book = await this.store.getBook(id)
+      if (book.format === 'pdf') throwPdfNoText()
       const result = searchInBook(book, input.query, {
         limit,
         ...(chapterIndex === undefined ? {} : { chapterIndex }),
@@ -1047,6 +1561,44 @@ export class ReaderService {
     return this.mutate(async state => {
       const targetBookId = this.resolveBookId(state, bookId)
       const book = await this.store.getBook(targetBookId)
+      if (book.format === 'pdf') {
+        const pdfPageCount = pageCountOf(book)
+        if (pdfPageCount <= 0) throw new ReaderServiceError('book-corrupt', `书籍 ${targetBookId} 没有任何页面`)
+        let targetPage: number
+        if (pageIndex !== undefined) {
+          targetPage = pageIndex
+        } else if (tocId !== undefined) {
+          const outline = book.pdf?.outline ?? []
+          const outlineIndex = pdfOutlineIndex(tocId)
+          const entry = outlineIndex === undefined ? undefined : outline[outlineIndex]
+          if (entry === undefined) {
+            throw new ReaderServiceError('location-invalid', `PDF 目录项不存在：${tocId}（请使用 reader_get_toc 返回的 id）`)
+          }
+          if (entry.pageIndex < 0) {
+            throw new ReaderServiceError('location-invalid', `该 PDF 目录项没有可定位的页码：${tocId}`)
+          }
+          targetPage = entry.pageIndex
+        } else {
+          // chapterIndex / offset describe text positions that a fixed-layout PDF does not have.
+          throwPdfNoText()
+        }
+        if (!isInt(targetPage) || targetPage < 0 || targetPage >= pdfPageCount) {
+          throw new ReaderServiceError('page-invalid', `定位结果页码 ${targetPage} 超出范围：有效页码为 0–${pdfPageCount - 1}`)
+        }
+        const pdfPage = pdfPageDetail(book, targetPage)
+        const pdfChanged = state.activeBookId !== targetBookId || state.pageIndex !== targetPage
+        if (!pdfChanged) {
+          return { snapshot: await this.snapshotOf(state), page: pdfPage }
+        }
+        const next: PersistedState = {
+          ...state,
+          activeBookId: targetBookId,
+          pageIndex: targetPage,
+          revision: state.revision + 1,
+        }
+        await this.store.commit(next)
+        return { snapshot: await this.snapshotOf(next), page: pdfPage }
+      }
       if (book.pages.length === 0) throw new ReaderServiceError('book-corrupt', `书籍 ${targetBookId} 没有任何页面`)
       const resolved = locateInBook(book, {
         ...(pageIndex === undefined ? {} : { pageIndex }),
@@ -1080,6 +1632,31 @@ export class ReaderService {
       throw new ReaderServiceError('invalid-argument', 'direction 必须是 "next" 或 "prev"')
     }
     return this.mutate(async state => {
+      if (state.activeBookId === null) {
+        throw new ReaderServiceError('no-active-book', '当前没有打开的书；请先导入或打开一本书。')
+      }
+      const activeBook = await this.store.getBook(state.activeBookId)
+      if (activeBook.format === 'pdf') {
+        const pdfPageCount = pageCountOf(activeBook)
+        if (pdfPageCount <= 0) throw new ReaderServiceError('book-corrupt', '当前 PDF 没有任何页面')
+        const current = Math.min(Math.max(state.pageIndex, 0), pdfPageCount - 1)
+        const target = direction === 'next' ? Math.min(current + 1, pdfPageCount - 1) : Math.max(current - 1, 0)
+        if (target === current) {
+          return {
+            snapshot: await this.snapshotOf(state),
+            page: pdfPageDetail(activeBook, current),
+            moved: false,
+            message: direction === 'next' ? '已经是最后一页，页码保持不变。' : '已经是第一页，页码保持不变。',
+          }
+        }
+        const next: PersistedState = { ...state, pageIndex: target, revision: state.revision + 1 }
+        await this.store.commit(next)
+        return {
+          snapshot: await this.snapshotOf(next),
+          page: pdfPageDetail(activeBook, target),
+          moved: true,
+        }
+      }
       const { book, pageIndex: current } = await this.requireActiveBook(state)
       const pageCount = book.pages.length
       const target = direction === 'next' ? Math.min(current + 1, pageCount - 1) : Math.max(current - 1, 0)
@@ -1119,6 +1696,13 @@ export class ReaderService {
       }
       const pick = (refs: ReadingReference[]): ReadingReference[] =>
         refs.filter(ref => filterId === undefined || ref.bookId === filterId).map(ref => ({ ...ref }))
+      // Fixed-layout PDFs have no text quotes or highlights; never surface text
+      // annotations from other books as if they belonged to the PDF being read.
+      const targetId = filterId ?? state.activeBookId ?? undefined
+      const targetFormat = targetId === undefined ? undefined : state.books.find(book => book.id === targetId)?.format
+      if (targetFormat === 'pdf') {
+        return { activeBookId: state.activeBookId, pendingReferences: [], highlights: [] }
+      }
       return {
         activeBookId: state.activeBookId,
         pendingReferences: pick(state.pendingReferences),

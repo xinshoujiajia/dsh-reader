@@ -3,8 +3,84 @@
  * These types contain no runtime dependencies so every layer can import them.
  */
 
-export type BookFormat = 'epub' | 'markdown'
-export type BlockType = 'heading' | 'paragraph' | 'quote' | 'list-item' | 'code'
+export type BookFormat = 'epub' | 'markdown' | 'pdf'
+export type BlockType = 'heading' | 'paragraph' | 'quote' | 'list-item' | 'code' | 'image' | 'math' | 'table'
+
+export type InlineMark = 'strong' | 'emphasis' | 'code' | 'del' | 'sup' | 'sub' | 'link'
+
+/** Serializable MathML tree rendered directly as React elements on the client. */
+export interface MathTreeNode {
+  type: string
+  attrs?: Record<string, string>
+  style?: Record<string, string>
+  className?: string
+  children?: MathTreeChild[]
+}
+export type MathTreeChild = MathTreeNode | string
+
+export interface MathSpec {
+  /** TeX is converted to MathML on the client; stored MathML is already sanitized. */
+  format: 'tex' | 'mathml'
+  source: string
+  display: boolean
+  tree?: MathTreeNode
+}
+
+export interface ImageSpec {
+  assetId: string
+  alt: string
+  title?: string
+  width?: number
+  height?: number
+}
+
+export interface InlineText {
+  type: 'text'
+  text: string
+  /** Inline styles applied to this text run. */
+  marks?: InlineMark[]
+  /** Destination shown as a title for non-navigating links. */
+  href?: string
+}
+
+export interface InlineMath {
+  type: 'math'
+  math: MathSpec
+  /** Plain-text projection included in Chapter.text for search/tools. */
+  text: string
+}
+
+export interface InlineImage {
+  type: 'image'
+  image: ImageSpec
+  /** Plain-text projection included in Chapter.text for search/tools. */
+  text: string
+}
+
+export type InlineNode = InlineText | InlineMath | InlineImage
+
+export interface TableSpec {
+  rows: string[][]
+  /** Leading rows rendered as header cells (0 when no header was identified). */
+  headerRows: number
+}
+
+export interface ListSpec {
+  ordered: boolean
+  /** One-based nesting depth. */
+  depth: number
+  /** Display marker supplied by the parser (e.g. "1." or "•"). */
+  marker?: string
+}
+
+export interface BookAsset {
+  id: string
+  mediaType: string
+  bytes: number
+  width?: number
+  height?: number
+  sha256?: string
+}
 
 export interface ChapterBlock {
   /** Zero-based index inside the owning chapter. */
@@ -13,6 +89,16 @@ export interface ChapterBlock {
   text: string
   /** Heading level (1-6) when `type === 'heading'`. */
   level?: number
+  /** Rich text runs for textual blocks; their text concatenation equals `text`. */
+  inline?: InlineNode[]
+  /** Display formula metadata when `type === 'math'`. */
+  math?: MathSpec
+  /** Image metadata when `type === 'image'`. */
+  image?: ImageSpec
+  /** Structured table metadata when `type === 'table'`. */
+  table?: TableSpec
+  /** List item presentation metadata when `type === 'list-item'`. */
+  list?: ListSpec
 }
 
 export interface Chapter {
@@ -64,6 +150,40 @@ export interface Page {
   text: string
 }
 
+/** One bookmark entry extracted from a PDF outline. The reader never stores link URLs or actions. */
+export interface PdfOutlineEntry {
+  /** Whitespace-normalized, length-capped bookmark title. */
+  title: string
+  /** One-based nesting depth (top-level bookmarks are level 1). */
+  level: number
+  /** Zero-based target page index, or -1 when the destination cannot be resolved to a page. */
+  pageIndex: number
+}
+
+/** Fixed-layout PDF metadata persisted on a Book; raw PDF bytes live beside the JSON in the store. */
+export interface PdfMetadata {
+  pageCount: number
+  outline: PdfOutlineEntry[]
+  /** True when outline extraction stopped at the configured entry/depth limit. */
+  outlineTruncated?: boolean
+}
+
+export type PdfPageImageMediaType = 'image/jpeg' | 'image/png'
+
+/**
+ * One rendered PDF page image attached to a PDF chat or sync prompt.
+ * `data` is raw base64 (no `data:` prefix); the reader renders the page itself
+ * from the PDF document rather than capturing the UI.
+ */
+export interface PdfPageImage {
+  mediaType: PdfPageImageMediaType
+  data: string
+  /** Optional safe attachment file name (no path separators). */
+  name?: string
+  width?: number
+  height?: number
+}
+
 export interface Book {
   schemaVersion: 1
   id: string
@@ -77,6 +197,10 @@ export interface Book {
   pages: Page[]
   /** Total UTF-16 length of all chapter plain texts. */
   totalChars: number
+  /** Image assets extracted from the imported source (binary bytes live in the store). */
+  assets?: BookAsset[]
+  /** Present on `format === 'pdf'` books; such books have no text chapters or text pages. */
+  pdf?: PdfMetadata
 }
 
 export interface BookSummary {
@@ -111,11 +235,18 @@ export interface ResolvedRange extends TextRange {
 
 export type ReferenceKind = 'quote' | 'highlight'
 
+/** The five preset highlight colors. Stored on highlights; quotes never carry a color. */
+export const HIGHLIGHT_COLORS = ['yellow', 'green', 'blue', 'pink', 'purple'] as const
+export type HighlightColor = (typeof HIGHLIGHT_COLORS)[number]
+export const DEFAULT_HIGHLIGHT_COLOR: HighlightColor = 'yellow'
+
 /** A durable, position-addressed excerpt. Quotes are pending sidebar references; highlights live in the book. */
 export interface ReadingReference extends ResolvedRange {
   id: string
   kind: ReferenceKind
   createdAt: number
+  /** Present on highlights; older saved highlights are normalized to the default yellow. */
+  color?: HighlightColor
 }
 
 export type ReadingMode = 'silent' | 'sync'
@@ -178,6 +309,13 @@ export const TITLE_PREFIX_USER = '【用户】'
 
 /** DSH's shared authenticated fetch channel. The Host half registers this exact path. */
 export const READER_RPC_PATH = '/api/reader.rpc'
+export const READER_ASSET_PATH = '/api/reader.asset'
+/** Exact GET/HEAD route serving a stored PDF source with byte-range support (`?bookId=`). */
+export const READER_PDF_PATH = '/api/reader.pdf'
+/** Exact GET/HEAD route serving PDF.js static resources (`?path=<allowlisted relative path>`). */
+export const READER_PDFJS_PATH = '/api/reader.pdfjs'
+/** Exact POST route streaming one PDF upload (`?filename=...`). */
+export const READER_IMPORT_PDF_PATH = '/api/reader.import-pdf'
 
 export type PageTurnReason = 'next' | 'prev' | 'jump'
 
@@ -219,7 +357,7 @@ export interface RpcMethods {
     res: { snapshot: ReaderSnapshot }
   }
   page: {
-    req: { pageIndex: number; reason: PageTurnReason }
+    req: { pageIndex: number; reason: PageTurnReason; pageImage?: PdfPageImage }
     res: { snapshot: ReaderSnapshot }
   }
   setMode: {
@@ -239,7 +377,11 @@ export interface RpcMethods {
     res: { snapshot: ReaderSnapshot }
   }
   addHighlight: {
-    req: { bookId?: string; chapterIndex: number; start: number; end: number }
+    req: { bookId?: string; chapterIndex: number; start: number; end: number; color?: HighlightColor }
+    res: { highlight: ReadingReference; snapshot: ReaderSnapshot }
+  }
+  setHighlightColor: {
+    req: { id: string; color: HighlightColor }
     res: { highlight: ReadingReference; snapshot: ReaderSnapshot }
   }
   removeHighlight: {
@@ -247,7 +389,7 @@ export interface RpcMethods {
     res: { snapshot: ReaderSnapshot }
   }
   sendMessage: {
-    req: { text: string; referenceIds?: string[] }
+    req: { text: string; referenceIds?: string[]; pageImage?: PdfPageImage }
     res: { snapshot: ReaderSnapshot; chat: ChatSnapshot; sent: boolean }
   }
   cancelTurn: {
@@ -281,5 +423,19 @@ export const READER_LIMITS = {
   maxContextChars: 1200,
   maxSearchResults: 30,
   maxReferenceChars: 6000,
+  maxAssetBytes: 16 * 1024 * 1024,
+  maxBookAssetBytes: 64 * 1024 * 1024,
+  maxMathChars: 4000,
+  /** Decoded byte cap for one rendered PDF page image sent as a chat attachment. */
+  maxPageImageBytes: 16 * 1024 * 1024,
+  maxPageImageNameChars: 120,
 } as const
 
+/** Bounded PDF metadata extraction. These are metadata quality limits, never a file-size cap. */
+export const PDF_LIMITS = {
+  maxOutlineEntries: 2000,
+  maxOutlineDepth: 10,
+  maxOutlineTitleChars: 300,
+  maxTitleChars: 500,
+  maxAuthorChars: 300,
+} as const

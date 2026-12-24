@@ -46,9 +46,12 @@ if (rawPath !== finalPath) {
 const listing = spawnSync('tar', ['-tzf', finalPath], { encoding: 'utf8' })
 if (listing.status !== 0) throw new Error(`tarball listing failed: ${listing.stderr}`)
 const files = listing.stdout.split(/\r?\n/).filter(Boolean)
-for (const required of ['package/package.json', 'package/dist/index.js', 'package/dist/client.js', 'package/cordis.patch.yml', 'package/icon.svg', 'package/README.md', 'package/LICENSE']) {
+for (const required of ['package/package.json', 'package/dist/index.js', 'package/dist/client.js', 'package/dist/pdfjs/worker.mjs', 'package/cordis.patch.yml', 'package/icon.svg', 'package/README.md', 'package/LICENSE']) {
   if (!files.includes(required)) throw new Error(`tarball is missing ${required}`)
 }
+if (!files.some(name => /^package\/dist\/pdfjs\/cmaps\/.+\.bcmap$/.test(name))) throw new Error('tarball is missing PDF.js CMaps')
+if (!files.some(name => /^package\/dist\/pdfjs\/standard_fonts\/.+\.(pfb|ttf)$/.test(name))) throw new Error('tarball is missing PDF.js standard fonts')
+if (!files.some(name => /^package\/dist\/pdfjs\/wasm\/.+\.wasm$/.test(name))) throw new Error('tarball is missing PDF.js WASM decoders')
 if (files.some(name => /node_modules|\.env|test-results/.test(name))) throw new Error('tarball contains development-only files')
 
 const bytes = await readFile(finalPath)
