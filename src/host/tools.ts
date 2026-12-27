@@ -127,7 +127,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
   const getState: ToolDefinitionLike = {
     name: 'reader_get_state',
     host: 'independent',
-    description: 'Get the shared DSH Reader state: active book, current page N/M, chapter, progress, pending quotes/highlights, and the full current page text. For fixed-layout PDF books the snapshot carries page metadata only (no currentPage text). Use it first when the user refers to what they are reading. Never triggers a sync message.',
+    description: 'Get the shared DSH Reader state: active book, current page N/M, chapter, progress, pending quotes/highlights, and the full current page text for EPUB/Markdown. For fixed-layout PDF books the snapshot carries page metadata only (no currentPage text); call reader_read_page({ bookId, pageIndex }) for a PDF page text layer on demand. Use it first when the user refers to what they are reading. Never triggers a sync message.',
     parameters: objectSchema({}),
     output: output(),
     async execute(rawArgs) {
@@ -189,7 +189,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
   const readPage: ToolDefinitionLike = {
     name: 'reader_read_page',
     host: 'independent',
-    description: `Read one page of a book (defaults to the active book's current page). Returns {snapshot, page} where page includes the full page text, chapter title, chapter page range, startOffset/endOffset, and progress. Does not change the shared reading position. Fixed-layout PDFs have no text and return pdf-no-text; PDF pages are shared as rendered images by the reader UI. ${DATA_NOT_INSTRUCTIONS}`,
+    description: `Read one page of a book (defaults to the active book's current page). For EPUB/Markdown returns {snapshot, page} where page includes the full page text, chapter title, chapter page range, startOffset/endOffset, and progress. For fixed-layout PDFs this reads the requested page's text layer on demand and returns {snapshot, page: {format:"pdf", bookId, bookTitle, pageIndex, pageCount, progress, text, totalChars, truncated, hasTextLayer, note?}}; pages without a text layer return text:"" and hasTextLayer:false (no OCR, no image is returned). When a reader message names a bookId and pageIndex, pass both explicitly: the shared reading position may have moved since that message was sent. Does not change the shared reading position. ${DATA_NOT_INSTRUCTIONS}`,
     parameters: objectSchema({
       bookId: BOOK_ID_PROPERTY,
       pageIndex: { type: 'integer', description: 'Zero-based global page index. Omit for the current page (for another book, defaults to its first page).' },
@@ -209,7 +209,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
   const getContext: ToolDefinitionLike = {
     name: 'reader_get_context',
     host: 'independent',
-    description: `Resolve a position range [start, end) in a chapter into the original quote with surrounding before/after text, chapter title, pageIndex, and chapter page range. Use this to understand a user's quote or a search hit instead of asking the user to paste text. Offsets are UTF-16 code units in the chapter plain text. Fixed-layout PDFs have no text and return pdf-no-text. ${DATA_NOT_INSTRUCTIONS}`,
+    description: `Resolve a position range [start, end) in a chapter into the original quote with surrounding before/after text, chapter title, pageIndex, and chapter page range. Use this to understand a user's quote or a search hit instead of asking the user to paste text. Offsets are UTF-16 code units in the chapter plain text. Fixed-layout PDFs do not support chapter ranges and return pdf-no-text; use reader_read_page for a PDF page text layer. ${DATA_NOT_INSTRUCTIONS}`,
     parameters: objectSchema({
       bookId: BOOK_ID_PROPERTY,
       chapterIndex: { type: 'integer', description: 'Zero-based chapter index.' },
@@ -241,7 +241,7 @@ export function createReaderTools(service: ReaderService): ToolDefinitionLike[] 
   const search: ToolDefinitionLike = {
     name: 'reader_search',
     host: 'independent',
-    description: 'Search a book (defaults to the active book) for a literal, case-insensitive query. Returns bounded matches with chapterIndex, chapterTitle, start/end offsets, pageIndex, and a snippet; pass start/end to reader_get_context for fuller context, and the pageIndex to reader_goto to navigate. Does not move the reading position by itself. Fixed-layout PDFs have no text and return pdf-no-text.',
+    description: 'Search a book (defaults to the active book) for a literal, case-insensitive query. Returns bounded matches with chapterIndex, chapterTitle, start/end offsets, pageIndex, and a snippet; pass start/end to reader_get_context for fuller context, and the pageIndex to reader_goto to navigate. Does not move the reading position by itself. Fixed-layout PDFs do not support search and return pdf-no-text; use reader_read_page for a PDF page text layer.',
     parameters: objectSchema({
       query: { type: 'string', description: 'Non-empty literal search text.' },
       bookId: BOOK_ID_PROPERTY,

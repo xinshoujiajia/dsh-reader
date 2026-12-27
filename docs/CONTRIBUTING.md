@@ -27,7 +27,7 @@ pnpm test:client
 富文本、资产与 PDF 相关的聚焦测试（提交前至少跑一次）：
 
 ```powershell
-node node_modules/tsx/dist/cli.mjs --test tests/core/rich.test.ts tests/core/markdown.test.ts tests/core/epub.test.ts tests/host/assets.test.ts tests/host/pdf.test.ts tests/host/pdf-ai.test.ts tests/client/rich.test.ts tests/client/pdf.test.ts tests/client/pdf-ui.test.ts tests/client/pdf-sharing.test.ts tests/client/selection.test.ts
+node node_modules/tsx/dist/cli.mjs --test tests/core/rich.test.ts tests/core/markdown.test.ts tests/core/epub.test.ts tests/host/assets.test.ts tests/host/pdf.test.ts tests/host/pdf-ai.test.ts tests/client/rich.test.ts tests/client/pdf.test.ts tests/client/pdf-ui.test.ts tests/client/pdf-context.test.ts tests/client/selection.test.ts
 ```
 
 交付前最终验证按以下顺序执行（不要运行 `pack-release.mjs`，打包由发布流程/主代理单独负责）：
@@ -43,7 +43,7 @@ node scripts/verify-package.mjs
 
 ## 目录所有权建议
 
-- `src/shared/contracts.ts` 是跨层契约：改动前先想清楚是否真的必要；改动后同步核心、Host、Client、测试与文档。PDF 相关类型（`PdfMetadata`、`PdfOutlineEntry`、`PdfPageImage`）、上限（`PDF_LIMITS`、`READER_LIMITS.maxPageImageBytes`/`maxPageImageNameChars`）与路由常量（`READER_PDF_PATH`、`READER_PDFJS_PATH`、`READER_IMPORT_PDF_PATH`）都在这里。
+- `src/shared/contracts.ts` 是跨层契约：改动前先想清楚是否真的必要；改动后同步核心、Host、Client、测试与文档。PDF 相关类型（`PdfMetadata`、`PdfOutlineEntry`）、上限（`PDF_LIMITS`）与路由常量（`READER_PDF_PATH`、`READER_PDFJS_PATH`、`READER_IMPORT_PDF_PATH`）都在这里。`PdfPageImage` 仅保留为底层 `SessionBridge` 的可选图片类型，RPC 与 Reader 发送流程不得重新引入 `pageImage`。
 - `src/core` 保持纯 TypeScript：不要引入 DOM、Electron、DSH 或网络依赖；位置范围以 `Chapter.text` 的 UTF-16 偏移为准。固定版式 PDF 不经 `src/core` 解析，不要为了 PDF 在 core 中引入 PDF.js 或 DOM 依赖。
 - `src/host` 不直接 import `@deepseek-ai/*` 运行时包；通过 `ctx`（`sessionController`、`tools`、`connection.fetch`）访问 DSH。真实 API 形状集中在 `session-bridge.ts`。
 - `src/client` 只 external `react`；不要 import DSH 内部客户端 UI 包，不要修改其它插件 DOM。颜色只用 `--dsw-alias-*` / `--dsw-specific-*` token 及其 `color-mix` 派生。PDF 页面本身用白底 canvas，不能用 `dangerouslySetInnerHTML` 或把 PDF 文本/HTML 注入 DOM（`tests/client/hygiene.test.ts` 允许 `pdfjs-dist` 的静态/动态导入，但仍禁止 `innerHTML`/`dangerouslySetInnerHTML`）。
@@ -61,12 +61,12 @@ node scripts/verify-package.mjs
 
 ## 固定版式 PDF 契约与约束
 
-- **只做固定版式阅读**：PDF 不重排、不 OCR、不依赖/构建文本层，不支持选区、复制文本、高亮、引用或文本搜索；**不要为 PDF 添加文本抽取并交给模型/工具的路径**。PDF 的 `Book` 必须保持 `format: 'pdf'`、`chapters: []`、`pages: []`、`toc: []`、`totalChars: 0`，只有 `pdf: { pageCount, outline, outlineTruncated? }`；PDF 字节绝不进 Book JSON/`state.json`/RPC 返回，只存 `books/<bookId>.source.pdf`。
+- **只做固定版式阅读 + 按需页文本**：PDF 不重排、不 OCR、渲染不依赖/不构建 UI 文本层，阅读界面不支持选区、复制文本、高亮、引用或文本搜索。**允许且仅允许 `reader_read_page({ bookId, pageIndex })` 在 Agent 显式调用时用 PDF.js `getTextContent` 读取指定页文本层并返回有界纯文本（不做 OCR、不返回图片、不随消息自动抽取）**；不要新增自动发送 PDF 正文/图片的消息路径。PDF 的 `Book` 必须保持 `format: 'pdf'`、`chapters: []`、`pages: []`、`toc: []`、`totalChars: 0`，只有 `pdf: { pageCount, outline, outlineTruncated? }`；PDF 字节绝不进 Book JSON/`state.json`/RPC 返回，只存 `books/<bookId>.source.pdf`。
 - **依赖与构建**：
   - `pdfjs-dist` 固定在 `package.json`/lockfile 中（当前 `6.5.438`，Apache-2.0），不得放宽为任意版本或改换 CDN。
   - Host 构建将 `pdfjs-dist` 与 `pdfjs-dist/*` 保持 **external**（`scripts/build.mjs`），Node 端只 dynamic import `pdfjs-dist/legacy/build/pdf.mjs`；不要把浏览器 build（`build/pdf.mjs`）打进 Host，也不要将 legacy build 打进 Client。
   - Client 以动态 `import('pdfjs-dist/build/pdf.mjs')` 懒加载并把 `GlobalWorkerOptions.workerSrc` 指向 `/api/reader.pdfjs?path=worker.mjs`；PDF.js 浏览器构建可内联进 `dist/client.js`，但 **worker、CMaps、standard fonts、WASM 不打包进 client**，必须由 `scripts/build.mjs` 从 `node_modules/pdfjs-dist` 复制到 `dist/pdfjs/`（`worker.mjs`、`cmaps/*.bcmap`、`standard_fonts/*.(pfb|ttf|otf|ttc)`、`wasm/*.(wasm|js)`）。任一目录为空/缺失构建应失败；`verify-package.mjs` 与 `pack-release.mjs` 都要继续校验这些资源存在。
-  - 升级 `pdfjs-dist` 时：更新依赖与锁文件 → 重新构建 → `verify-package` → `make-notices` → 在真实 DSH 中重验页面渲染（含扫描页/CMap/标准字体/BigInt WASM 解码等路径）、页面图片共读与同步、worker 加载路径；不要只凭单测升级。
+  - 升级 `pdfjs-dist` 时：更新依赖与锁文件 → 重新构建 → `verify-package` → `make-notices` → 在真实 DSH 中重验页面渲染（含扫描页/CMap/标准字体/BigInt WASM 解码等路径）、PDF 元数据消息与同步、`reader_read_page` 按需文本层抽取、worker 加载路径；不要只凭单测升级。
 - **Worker 与 CSP/安全边界**：
   - worker 与所有 PDF.js 静态资源必须同源、经 Host exact 路由提供；不要用 `blob:`/`data:` URL 或内联脚本启动 worker，否则容易被宿主 CSP 或 `verify-package` 的静态检查/真实 DSH 环境破坏。`cache-control` 必须是 `private, no-cache`（URL 稳定，不能 immutable 导致旧 worker 配新 API）。
   - `GET/HEAD /api/reader.pdfjs?path=` 是 **exact query 路由**：DSH `connection.fetch` 只匹配精确 pathname，**不能**把资源写成 `/api/reader.pdfjs/worker.mjs` 这样的路径前缀，也不要试图通过 `?path=../…` 或子目录逃离 `dist/pdfjs`。只允许 `worker.mjs`、`cmaps/`、`standard_fonts/`、`wasm/` 下的单段白名单文件名（见 `isAllowedPdfjsPath`）；任何新增资源类型先扩展白名单、MIME 映射和测试。
@@ -76,11 +76,11 @@ node scripts/verify-package.mjs
 - **流式上传与无大小上限**：`POST /api/reader.import-pdf?filename=` 的 `ReaderFetchRoute` 必须保持 `requestBody: 'streaming'`；client 直接把 `File` 作为 `fetch` body（`importPdfFile`），不得改回 base64 RPC 或加客户端大小检查。Host `importPdf` 必须逐块写入 `books/.import-*.pdf.tmp`（带背压，不缓冲整文件），只在前 1024 字节内检查 `%PDF-`；**不要为 PDF 引入产品层文件大小上限**（旧的 64 MiB `maxImportBytes` 只属于 EPUB/Markdown base64 RPC）。无论成功、解析失败、加密、流错误还是请求 abort，都必须删除临时文件/未提交 Book 且不改变 `state.json`；成功时先原子移动到 `source.pdf` 再写小 Book JSON 与状态。`filename` 查询参数只取 basename 且必须 `.pdf`；上传体积用流式读取，不能用 `Content-Length` 拒绝。
 - **元数据解析（`pdf-meta.ts`）**：只调用 `getMetadata`/`getOutline`/`getPermissions`/`getPageIndex` 等元数据 API；通过 `PDFDataRangeTransport` 从临时文件按需读（不要把整个上传再作为 Uint8Array 传入）；不渲染、不加载 XFA、不启用脚本、不提供密码。`PasswordException` 或 `getPermissions() !== null`（含仅所有者密码）都必须映射为 `pdf-encrypted`，其他解析失败为 `pdf-invalid`。大纲遵守 `PDF_LIMITS`（2000 项/10 层/标题 300 字符/书名 500/作者 300），不可解析目标 `pageIndex: -1`，损坏大纲不应阻止打开；`finally` 中销毁 loading task、abort transport 并关闭文件句柄。
 - **PDF 源文件路由（`pdf-range.ts` / `routes.ts`）**：`GET/HEAD /api/reader.pdf?bookId=` 只服务 `state.books` 中登记且 `format === 'pdf'` 的 id（`isValidBookId` 校验），打开 `books/<bookId>.source.pdf`；不得将 `bookId` 直接拼路径。Range 解析只支持单范围 `bytes=start-end` / `bytes=start-` / `bytes=-n`：无 Range 返回整文件 200，`HEAD` 同头无 body，整文件/范围都从磁盘流式返回（不把整文件读进内存）；206 带 `Content-Range`/`Content-Length`；多范围、非 bytes、畸形或不可满足 Range 返回 416 `Content-Range: bytes */<size>` 与 `Accept-Ranges: bytes`（不是 400/200）；未知/非 PDF/缺失文件 404，非 GET/HEAD 405 + `Allow: GET, HEAD`，其它 I/O 错误 500 且不泄漏路径。扩展时同步 `tests/host/pdf.test.ts`。
-- **`pageImage` 契约（Host 是信任边界）**：`PdfPageImage = { mediaType: 'image/jpeg' | 'image/png', data: string, name?: string, width?: number, height?: number }`，`data` 为不带 `data:` 前缀的裸 base64。Host 必须用 `validatePdfPageImage` 校验：去空白后合法 base64、解码估算 ≤ `READER_LIMITS.maxPageImageBytes`（**16 MiB**）、媒体类型仅 JPEG/PNG、`name` 非空 ≤ **120** 字符且不得为路径或含 `\`/`/`/`:`/控制字符、可选 `width`/`height` 为 1–100000 的整数；错误抛 `invalid-image`，不得发送任何降级内容。客户端分享默认由 `src/client/pdf-sharing.ts` 提供 **2000 px 长边、JPEG 质量 0.88**（`PDF_PAGE_IMAGE_MAX_LONG_EDGE`/`PDF_PAGE_IMAGE_QUALITY`）；`src/client/pdf.ts` 的通用离屏渲染默认是 1600 px、质量 0.86（`PDF_DEFAULT_IMAGE_MAX_LONG_EDGE`/`PDF_DEFAULT_IMAGE_QUALITY`），测试与文档里不要混淆。离屏 canvas 从 PDF 文档重新渲染（不是 UI 截图），有 32,000,000 像素预算与 8192 长边上限；页面切换/换书时渲染结果必须作废。
-- **PDF 手动提问**：`ReaderApp.handleSend` 必须用 `buildPdfQuestionRequest` 渲染**当前页**并只发送 `{text, pageImage}`（无 `referenceIds`、无页面文本）；渲染未就绪/失败时返回 `false`、保留输入文字并提示，**绝不退化为纯文本**。Host `sendMessage` 对 PDF 必须要求 `pageImage`（缺图 `pdf-image-required`），忽略待发送引用与 `referenceIds`，用 `buildPdfChatPrompt`（只含书名/页码与“附带页面图片、不发送正文文本”说明）调用 `bridge.sendPrompt(sessionId, prompt, pageImage)`；发送失败不消费引用，`image-unsupported`/`attachment-invalid` 原样透出错误码，其他映射 `send-failed`。
-- **PDF 同步**：只允许 `format==='pdf' && mode==='sync' && sessionId!=null && reason==='next' && target===old+1 && 0<=target<pageCount` 时由客户端在翻页前渲染**目标页**并把 `pageImage` 附到 `page` RPC（`shouldRenderPdfSyncPageImage`/`buildPdfSyncPageRequest`）；上一页、跳转、目录、打开书、Agent `reader_turn_page`、未绑定、静默模式都不渲染/不发图。图片渲染失败时仍发不带 `pageImage` 的普通 `page` 请求（页码照常前进）；Host 的同步分支先持久化新页码，再校验/发送 `buildPdfSyncPrompt` + 图片；缺图/校验失败/发送失败记录 `lastSync = {pageIndex, at, status:'failed', message(≤500 字符)}` 且**不回滚页码、不发送纯文本**，成功记录 `status:'sent'`。EPUB/Markdown 忽略误传的 `pageImage`，行为不变。`reader_turn_page` 永远不发图。
-- **模型能力与错误映射**：`SessionBridge.sendPrompt(sessionId, text, image?)` 的 DSH `content` 顺序固定为 `[{type:'text', text}, {type:'image', mediaType, data, name?}]`；`data` 是裸 base64。图片相关 prompt 失败时，消息/原因/错误码含 `MODEL_DOES_NOT_SUPPORT_IMAGES` 或英文/中文“模型不支持图片”模式 → `SessionPromptError('image-unsupported', IMAGE_UNSUPPORTED_MESSAGE)`（消息“当前绑定会话的模型不支持图片输入，请先在 DSH 中切换到支持图片的模型。”）；否则含 `session/attachment-invalid`/`attachment-invalid` → `attachment-invalid` 并保留原详情；其他错误原样保留。手动 RPC 返回 `image-unsupported`/`attachment-invalid`，同步写入 `lastSync.message`。不要只按单一英文文案匹配；不要静默吞掉错误或改写为纯文本。
-- **Agent 工具约束**：`reader_get_state`/`reader_list_books`/`reader_get_toc`/`reader_goto`/`reader_turn_page` 支持 PDF；`reader_read_page`/`reader_read_chapter`/`reader_search`/`reader_get_context` 对 PDF 必须抛 `pdf-no-text`；`reader_list_annotations` 对 PDF 返回空数组；`reader_goto` 仅 `pageIndex`/`tocId`（`chapterIndex`/`offset` 抛 `pdf-no-text`，未解析大纲 `location-invalid`）；工具不返回图片/base64/资产 URL，也没有 PDF 文本抽取或发图接口。所有工具导航绝不触发同步。改动前先读 `docs/AGENT-TOOLS.md` 并补 `tests/host/pdf-ai.test.ts`。
+- **PDF 消息只发送元数据（不得重新引入页面图片）**：`sendMessage.req = { text, referenceIds? }`、`page.req = { pageIndex, reason }`。Reader 的手动提问与同步都只传文本元数据：`bookId`、`pageIndex`、书名、总页数、进度；不发送页面图片或正文，也不依赖页面渲染/视觉模型；消息只需提示 Agent 用 `reader_read_page({ bookId, pageIndex })` 按需读取页文本层。`pageImage` 校验器、`pdf-image.ts`、`pdf-sharing.ts` 及相关 RPC 字段已删除；旧客户端多带的 `pageImage` 会被忽略，不得转发。底层 `SessionBridge.sendPrompt` 仍保留可选图片参数与通用图片错误映射（仅由测试覆盖），Reader 的调用点不得传图片。
+- **PDF 手动提问**：`ReaderApp.handleSend` 对 PDF 发送 `{ text, referenceIds: [] }`；Host `sendMessage` 的 PDF 分支忽略待发送引用与 `referenceIds`（不消费它们），用 `buildPdfChatPrompt`（`bookId`、书名、页码/`pageIndex`、进度 + “只发送元数据、未附带页面图片或正文”的说明）调用 `bridge.sendPrompt(sessionId, prompt)`；发送失败映射为 `send-failed` 且不消费引用。
+- **PDF 同步**：只允许 `format==='pdf' && mode==='sync' && sessionId!=null && reason==='next' && target===old+1 && 0<=target<pageCount` 时触发；Host 先持久化新页码，再生成并发送纯文本 `buildPdfSyncPrompt`（`bookId`、目标 `pageIndex`、书名、总页数、进度）。上一页、跳转、目录、打开书、Agent `reader_turn_page`、未绑定、静默模式都不发送。bridge 发送失败记录 `lastSync = {pageIndex, at, status:'failed', message(≤500 字符)}` 且**不回滚页码**，成功记录 `status:'sent'`。客户端直接发送 `{ pageIndex, reason }`，不再预渲染页面图片。
+- **模型能力与错误映射**：Reader 发送路径始终只产生 `[{type:'text', text}]`，没有图片 content part；发送失败按普通错误保留可读详情并映射为 `send-failed`（同步写入 `lastSync.message`）。不要把旧的 `pdf-image-required` / `invalid-image` / 图片模型错误路径重新引入 Reader 发送流程。
+- **Agent 工具约束**：`reader_get_state`/`reader_list_books`/`reader_get_toc`/`reader_goto`/`reader_turn_page`/`reader_read_page` 支持 PDF；其中 `reader_read_page` 按需用 PDF.js 读取指定页文本层（`format:'pdf'`、`text`、`totalChars`、`truncated`、`hasTextLayer`、`note?`，无文本层时 `text:''`/`hasTextLayer:false`，不做 OCR、不改变阅读位置、不触发同步）；`reader_read_chapter`/`reader_search`/`reader_get_context` 对 PDF 必须抛 `pdf-no-text` 并提示改用 `reader_read_page`；`reader_list_annotations` 对 PDF 返回空数组；`reader_goto` 仅 `pageIndex`/`tocId`（`chapterIndex`/`offset` 抛 `pdf-no-text`，未解析大纲 `location-invalid`）；工具不返回图片/base64/资产 URL，也没有 PDF 发图接口。所有工具调用绝不触发同步。改动前先读 `docs/AGENT-TOOLS.md` 并补 `tests/host/pdf-ai.test.ts`。
 - **禁止提交真实 PDF/截图/个人数据**：测试夹具用代码生成的极小 PDF 或合成字节（`tests/host/pdf-helpers.ts` 等），不要提交来自用户的论文/试题/扫描件、`books/*.source.pdf`、`~/.dsh/reader` 数据、会话日志或含个人信息的截图；截图前必须隐藏 DSH 左侧边栏（工作区列表、手机号等）。验收真实 PDF 只在本机临时导入，完成后删除并恢复书库。
 
 ## 真实 DSH 验证要求（PDF 改动）
@@ -89,8 +89,8 @@ node scripts/verify-package.mjs
 
 1. 重载插件后确认 `application: applied`；用原生文件对话框导入至少一本**文字版** PDF 与一本**大文件/扫描版** PDF（例如 >50 MB），确认流式上传、书库徽标、页数、标题/作者与内置大纲（如有）正确显示，原文件复制到 `books/<bookId>.source.pdf`。
 2. 打开 PDF：确认默认适应宽度、单页 canvas；检查缩放/重置/适应宽度/旋转与拖拽平移（至少手动试关键按钮）；确认没有选区/高亮/引用工具栏或文本搜索。
-3. 在 Reader 中新建临时绑定会话、绑定支持图片输入的模型，对某一页发送要求描述该页可见内容的问题，确认回答证明**页面图片**到达视觉模型（不是文本抽取/UI 截图）；再切到同步模式正常点下一页，确认 `上一页同步：第 N 页 · 已发送`/`已同步` 出现并收到基于目标页的回答。扫描/大 PDF 至少验证渲染与同步发送状态。
-4. 验证清理：删除临时 PDF，确认书库/原书页码恢复，解除绑定并切回静默；如实记录仍未验证的边界（模型不支持图片的真实 UI 提示、加密 PDF 真实界面拒绝、大纲点击跳转、渲染失败、浅色主题、触屏、PDF 表单/外链/JS 禁用、worker 非 fake-worker 等），**未验证的不要写成已验证**；截图隐藏左侧边栏且不保存/提交含个人信息的截图。
+3. 在 Reader 中新建临时绑定会话（不需要视觉模型），对某一页提问，确认会话消息**只含页码等元数据**且没有 `image` content part/页面图片；让 Agent 调用 `reader_read_page({ bookId, pageIndex })`，确认文本型 PDF 返回该页文本层、扫描页返回空文本并标记 `hasTextLayer:false`；再切到同步模式正常点下一页，确认 `上一页同步：第 N 页 · 已发送`/`已同步` 出现，且同步消息同样只含目标页元数据。扫描/大 PDF 至少验证渲染与同步发送状态。
+4. 验证清理：删除临时 PDF，确认书库/原书页码恢复，解除绑定并切回静默；如实记录仍未验证的边界（加密 PDF 真实界面拒绝、大纲点击跳转、渲染失败、浅色主题、触屏、PDF 表单/外链/JS 禁用、worker 非 fake-worker 等），**未验证的不要写成已验证**；截图隐藏左侧边栏且不保存/提交含个人信息的截图。
 5. 在 `docs/VERIFICATION.md` 记录真实结果、证据与未覆盖边界；验证完成前不要写“已实机验收”。
 
 ## 提交前检查清单
@@ -113,10 +113,10 @@ node scripts/verify-package.mjs
 
 - **位置优先**：引用、标记、同步上下文都应以书内稳定位置为基础，而不是依赖复制文本或屏幕像素。
 - **会话意识**：任何“AI 对话”都必须落到真实 DSH 会话；不要引入旁路模型调用或私有聊天存储冒充会话。
-- **省上下文**：工具与随消息发送的阅读上下文默认简洁、有界、可续读；避免把整章/全书自动塞进每次请求，也不向 DSH 系统提示注入阅读状态。PDF 页面图片是固定版式的必要媒介，但默认已限制为 2000 px JPEG，且只在用户提问/正常下一页同步时发送。
-- **同步节制**：只有用户正常翻下一页才触发自动同步；其它导航（及 Agent 工具）不触发。新增触发入口时请补同步矩阵测试（含 PDF 无图/失败不降级纯文本）。
+- **省上下文**：工具与随消息发送的阅读上下文默认简洁、有界、可续读；避免把整章/全书自动塞进每次请求，也不向 DSH 系统提示注入阅读状态。**所有格式（含 PDF）的消息只发送页码等元数据**，不把页面正文或图片重复塞进每次请求；页面内容只在 Agent 调用 `reader_read_page` 时按需读取（PDF 不做 OCR、无文本层返回空文本）。
+- **同步节制**：只有用户正常翻下一页才触发自动同步；其它导航（及 Agent 工具）不触发。新增触发入口时请补同步矩阵测试（含 PDF 元数据同步与失败不回滚页码）。
 - **跨平台**：Host 用 `node:path`、`os.homedir()`、环境变量等跨平台 API；不要写 Windows 盘符或 shell 命令。UI 不假设固定像素窗口。
 
 ## 报告问题
 
-请附：DSH 版本、操作系统、复现步骤、预期/实际行为、浏览器或 Host 日志中的错误（去掉个人路径/会话内容/书籍内容）。安全或隐私问题请避免在公开 issue 里附带真实书稿、PDF 页面图片或会话内容。
+请附：DSH 版本、操作系统、复现步骤、预期/实际行为、浏览器或 Host 日志中的错误（去掉个人路径/会话内容/书籍内容）。安全或隐私问题请避免在公开 issue 里附带真实书稿、PDF 页面内容或会话内容。

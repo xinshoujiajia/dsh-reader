@@ -14,7 +14,6 @@ import type {
   PageTurnReason,
   PdfMetadata,
   PdfOutlineEntry,
-  PdfPageImage,
   ReaderSnapshot,
   ReadingMode,
   ReadingReference,
@@ -39,8 +38,8 @@ import {
 } from './core-adapter.ts'
 import { ReaderServiceError, errorShape } from './errors.ts'
 import { buildChatPrompt, buildPdfChatPrompt, buildPdfSyncPrompt, buildSyncPrompt, type PromptReference } from './prompt.ts'
-import { validatePdfPageImage } from './pdf-image.ts'
 import { extractPdfMetadata, type ExtractedPdfMetadata } from './pdf-meta.ts'
+import { extractPdfPageText } from './pdf-text.ts'
 import type { SessionBridge } from './session-bridge.ts'
 import { clipText } from './session-bridge.ts'
 import {
@@ -58,6 +57,7 @@ import type {
   ReaderGotoResult,
   ReaderLocationQuery,
   ReaderPageDetail,
+  ReaderReadablePage,
   ReaderRangeInput,
   ReaderSearchMatch,
   ReaderTurnPageResult,
@@ -85,7 +85,7 @@ export interface ReaderServiceDeps {
 }
 
 const MAX_SYNC_ERROR_CHARS = 500
-const PDF_NO_TEXT_MESSAGE = 'PDF 为固定版式页面，不提供文本读取或搜索，请通过页面图片共读。'
+const PDF_NO_TEXT_MESSAGE = 'PDF 为固定版式页面，不支持此文本操作；请调用 reader_read_page({ bookId, pageIndex }) 按需读取指定页文本（扫描页可能没有文本层），导航可用 reader_get_toc / reader_goto / reader_turn_page。'
 
 function throwPdfNoText(): never {
   throw new ReaderServiceError('pdf-no-text', PDF_NO_TEXT_MESSAGE)
@@ -914,7 +914,7 @@ export class ReaderService {
    * +1 page change, an active bound session, and a real page change trigger
    * the next-page sync prompt. Everything else only persists the position.
    */
-  async page(input: { pageIndex: number; reason: PageTurnReason; pageImage?: PdfPageImage }): Promise<{ snapshot: ReaderSnapshot }> {
+  async page(input: { pageIndex: number; reason: PageTurnReason }): Promise<{ snapshot: ReaderSnapshot }> {
     const reason = input.reason
     if (reason !== 'next' && reason !== 'prev' && reason !== 'jump') {
       throw new ReaderServiceError('invalid-argument', 'reason 必须是 "next"、"prev" 或 "jump"')
@@ -951,23 +951,17 @@ export class ReaderService {
           return { snapshot: await this.snapshotOf(moved) }
         }
 
-        // Fixed-layout PDF sync: send the rendered target page image, never page text.
+        // Fixed-layout PDF sync: send the target page metadata only, never text or an image.
         const sessionId = moved.sessionId as string
         let record: PersistedState['lastSync']
         try {
-          if (input.pageImage === undefined || input.pageImage === null) {
-            throw new ReaderServiceError(
-              'pdf-image-required',
-              'PDF 同步失败：缺少当前页图片，未发送纯文本消息。请等待页面渲染完成后重试。',
-            )
-          }
-          const pageImage = validatePdfPageImage(input.pageImage)
           const prompt = buildPdfSyncPrompt({
+            bookId: activeBook.id,
             bookTitle: activeBook.title,
             pageIndex,
             pageCount: pdfPageCount,
           })
-          await this.bridge.sendPrompt(sessionId, prompt, pageImage)
+          await this.bridge.sendPrompt(sessionId, prompt)
           record = { pageIndex, at: this.clock(), status: 'sent' }
         } catch (error) {
           record = {
@@ -1188,7 +1182,7 @@ export class ReaderService {
    * real session first when unbound). Quotes are re-resolved from positions at
    * send time. Pending references are consumed only after the bridge accepts.
    */
-  async sendMessage(input: { text: string; referenceIds?: string[]; pageImage?: PdfPageImage }): Promise<{
+  async sendMessage(input: { text: string; referenceIds?: string[] }): Promise<{
     snapshot: ReaderSnapshot
     chat: ChatSnapshot
     sent: boolean
@@ -1222,23 +1216,15 @@ export class ReaderService {
       const isPdf = activeBook !== null && activeBook.format === 'pdf'
       let selected: ReadingReference[] = []
       let prompt: string
-      let pageImage: PdfPageImage | undefined
 
       if (isPdf) {
         const book = activeBook as Book
         const pdfPageCount = pageCountOf(book)
         if (pdfPageCount <= 0) throw new ReaderServiceError('book-corrupt', '当前 PDF 没有任何页面')
-        // PDF is fixed-layout: no page text and no pending references. The page
-        // image is mandatory; never fall back to sending a text-only question.
-        if (input.pageImage === undefined || input.pageImage === null) {
-          throw new ReaderServiceError(
-            'pdf-image-required',
-            'PDF 为固定版式页面，发送消息必须附带当前页图片；请等待页面渲染完成后重试。',
-          )
-        }
-        pageImage = validatePdfPageImage(input.pageImage)
+        // PDF is fixed-layout: metadata only. Pending text quotes stay untouched.
         const pageIndex = Math.min(Math.max(state.pageIndex, 0), pdfPageCount - 1)
         prompt = buildPdfChatPrompt({
+          bookId: book.id,
           bookTitle: book.title,
           pageIndex,
           pageCount: pdfPageCount,
@@ -1315,7 +1301,7 @@ export class ReaderService {
       }
 
       try {
-        await this.bridge.sendPrompt(sessionId, prompt, pageImage)
+        await this.bridge.sendPrompt(sessionId, prompt)
       } catch (error) {
         // Keep pending references untouched. If a new session was created, keep its binding durable.
         if (bindingChanged) {
@@ -1326,9 +1312,6 @@ export class ReaderService {
           }
         }
         const shape = errorShape(error)
-        if (shape.code === 'image-unsupported' || shape.code === 'attachment-invalid') {
-          throw new ReaderServiceError(shape.code, shape.message)
-        }
         throw new ReaderServiceError('send-failed', `发送消息失败：${shape.message}`)
       }
 
@@ -1433,7 +1416,7 @@ export class ReaderService {
     })
   }
 
-  async readPage(input: { bookId?: string; pageIndex?: number } = {}): Promise<{ snapshot: ReaderSnapshot; page: ReaderPageDetail }> {
+  async readPage(input: { bookId?: string; pageIndex?: number } = {}): Promise<{ snapshot: ReaderSnapshot; page: ReaderReadablePage }> {
     let requestedPage: number | undefined
     if (input?.pageIndex !== undefined && input.pageIndex !== null) {
       if (!isInt(input.pageIndex)) throw new ReaderServiceError('invalid-argument', 'pageIndex 必须是整数')
@@ -1442,7 +1425,33 @@ export class ReaderService {
     return this.read(async state => {
       const id = this.resolveBookId(state, input?.bookId)
       const book = await this.store.getBook(id)
-      if (book.format === 'pdf') throwPdfNoText()
+      if (book.format === 'pdf') {
+        const pdfPageCount = pageCountOf(book)
+        if (pdfPageCount <= 0) throw new ReaderServiceError('book-corrupt', `书籍 ${id} 没有任何页面`)
+        const pageIndex = requestedPage === undefined
+          ? (id === state.activeBookId ? Math.min(Math.max(state.pageIndex, 0), pdfPageCount - 1) : 0)
+          : requestedPage
+        if (pageIndex < 0 || pageIndex >= pdfPageCount) {
+          throw new ReaderServiceError('page-invalid', `页码 ${pageIndex} 超出范围：有效页码为 0–${pdfPageCount - 1}`)
+        }
+        const extracted = await extractPdfPageText(this.store.pdfSourcePath(id), pageIndex)
+        const snapshot = await this.snapshotOf(state)
+        return {
+          snapshot,
+          page: {
+            format: 'pdf',
+            bookId: id,
+            bookTitle: book.title,
+            pageIndex,
+            pageCount: pdfPageCount,
+            progress: (pageIndex + 1) / pdfPageCount,
+            ...extracted,
+            ...(extracted.hasTextLayer
+              ? {}
+              : { note: '该页没有可提取的文本层（可能是扫描页或纯图像页）；本插件不做 OCR。' }),
+          },
+        }
+      }
       if (book.pages.length === 0) throw new ReaderServiceError('book-corrupt', `书籍 ${id} 没有任何页面`)
       let pageIndex: number
       if (requestedPage === undefined) {

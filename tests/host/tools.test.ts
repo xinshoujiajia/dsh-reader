@@ -111,6 +111,7 @@ test('reader_get_state returns snapshot plus current page detail (and omits curr
     const imported = await t.service.importBook({ filename: 'state.md', dataBase64: toBase64(markdownFixture()) })
     const state = await tools.get('reader_get_state')!.execute({}, {}) as any
     const page = await t.service.readPage()
+    if (!('startOffset' in page.page)) throw new Error('expected a text page detail')
     const current = state.currentPage
     assert.equal(current.bookId, imported.book.id)
     assert.equal(current.bookTitle, imported.book.title)
@@ -283,6 +284,7 @@ test('reader_get_context resolves quote, before, after, page and chapter ranges 
     assert.equal(resolved.chapterFirstPage, 0)
     assert.ok(resolved.chapterLastPage >= resolved.chapterFirstPage)
     const pageView = await t.service.readPage({ pageIndex: resolved.pageIndex })
+    if (!('chapterIndex' in pageView.page)) throw new Error('expected a text page detail')
     assert.equal(pageView.page.chapterIndex, 0)
     assert.ok(resolved.pageIndex >= resolved.chapterFirstPage && resolved.pageIndex <= resolved.chapterLastPage)
 

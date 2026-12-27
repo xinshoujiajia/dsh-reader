@@ -115,6 +115,7 @@ test('sendMessage without a binding auto-creates and binds a real session, attac
   const t = await withBook()
   try {
     const page = await t.service.readPage()
+    assert.ok('chapterTitle' in page.page, 'the fixture is an EPUB/Markdown text page')
     const r1 = (await t.service.addReference({ chapterIndex: 0, start: 3, end: 33 })).reference
     const r2 = (await t.service.addReference({ chapterIndex: 1, start: 60, end: 90 })).reference
     assert.notEqual(r1.quote, r2.quote)
@@ -144,8 +145,9 @@ test('sendMessage without a binding auto-creates and binds a real session, attac
     assert.ok(prompt.includes(`第 1 / ${page.snapshot.pageCount} 页`))
     assert.ok(prompt.includes(`章节：${page.page.chapterTitle}`))
     assert.ok(prompt.includes('进度：'))
-    assert.ok(prompt.includes(`当前页（字符 ${page.page.startOffset}–${page.page.endOffset}）`))
-    assert.ok(prompt.includes(page.page.text), 'current page text is included')
+    assert.ok(prompt.includes(`当前页字符范围：${page.page.startOffset}–${page.page.endOffset}`))
+    assert.ok(prompt.includes(`reader_read_page({ bookId: "${page.page.bookId}", pageIndex: 0 })`))
+    assert.ok(!prompt.includes(page.page.text), 'current page text is not embedded; the agent reads it with a tool')
     assert.ok(prompt.includes('[引用 1]'))
     assert.ok(prompt.includes(`章节：${r1.chapterTitle}`))
     assert.ok(prompt.includes(`第 ${r1.pageIndex + 1} 页`))

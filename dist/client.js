@@ -28845,10 +28845,7 @@ window.__ModuleLoader__.load({
         maxReferenceChars: 6e3,
         maxAssetBytes: 16 * 1024 * 1024,
         maxBookAssetBytes: 64 * 1024 * 1024,
-        maxMathChars: 4e3,
-        /** Decoded byte cap for one rendered PDF page image sent as a chat attachment. */
-        maxPageImageBytes: 16 * 1024 * 1024,
-        maxPageImageNameChars: 120
+        maxMathChars: 4e3
       };
 
       // src/client/styles.css
@@ -32104,6 +32101,10 @@ window.__ModuleLoader__.load({
       }
 
       // src/client/state.ts
+      function activeFormatOfSnapshot(snapshot) {
+        if (!snapshot || snapshot.activeBookId === null) return null;
+        return snapshot.books.find((book) => book.id === snapshot.activeBookId)?.format ?? null;
+      }
       function sameBookSummary(a, b) {
         return a.id === b.id && a.title === b.title && a.author === b.author && a.format === b.format && a.sourceName === b.sourceName && a.addedAt === b.addedAt && a.chapterCount === b.chapterCount && a.pageCount === b.pageCount && a.totalChars === b.totalChars;
       }
@@ -46991,93 +46992,6 @@ window.__ModuleLoader__.load({
       }
       var PdfReader = React5.memo(React5.forwardRef(PdfReaderImpl));
 
-      // src/client/pdf-sharing.ts
-      var PDF_PAGE_IMAGE_MAX_LONG_EDGE = 2e3;
-      var PDF_PAGE_IMAGE_QUALITY = 0.88;
-      var PDF_PAGE_IMAGE_MEDIA_TYPE = "image/jpeg";
-      var PDF_PAGE_IMAGE_NAME_MAX_CHARS = 120;
-      function pdfPageImageRenderRequest(pageIndex) {
-        return {
-          ...pageIndex === void 0 ? {} : { pageIndex },
-          maxLongEdge: PDF_PAGE_IMAGE_MAX_LONG_EDGE,
-          mediaType: PDF_PAGE_IMAGE_MEDIA_TYPE,
-          quality: PDF_PAGE_IMAGE_QUALITY
-        };
-      }
-      function activeFormatOfSnapshot(snapshot) {
-        if (!snapshot || snapshot.activeBookId === null) return null;
-        return snapshot.books.find((book) => book.id === snapshot.activeBookId)?.format ?? null;
-      }
-      function activeBookTitleOfSnapshot(snapshot) {
-        if (!snapshot || snapshot.activeBookId === null) return "PDF";
-        const title = snapshot.books.find((book) => book.id === snapshot.activeBookId)?.title ?? "";
-        return title.trim() || "PDF";
-      }
-      function pageImageAttachmentName(bookTitle, pageIndex, mediaType) {
-        const extension = mediaType === "image/png" ? ".png" : ".jpg";
-        const prefix = "DSH Reader - ";
-        const suffix = ` - \u7B2C ${Math.max(0, Math.trunc(pageIndex)) + 1} \u9875${extension}`;
-        const cleanTitle = bookTitle.replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
-        const budget = Math.max(1, PDF_PAGE_IMAGE_NAME_MAX_CHARS - prefix.length - suffix.length);
-        const title = (cleanTitle || "PDF").slice(0, budget).trim() || "PDF";
-        return `${prefix}${title}${suffix}`;
-      }
-      function toPdfPageImagePayload(result, bookTitle) {
-        if (typeof result.base64 !== "string" || result.base64.length === 0) {
-          throw new PdfReadError("pdf-render", "The PDF page image is empty");
-        }
-        return {
-          mediaType: result.mediaType,
-          data: result.base64,
-          name: pageImageAttachmentName(bookTitle, result.pageIndex, result.mediaType),
-          ...Number.isSafeInteger(result.width) && result.width > 0 ? { width: result.width } : {},
-          ...Number.isSafeInteger(result.height) && result.height > 0 ? { height: result.height } : {}
-        };
-      }
-      function shouldRenderPdfSyncPageImage(snapshot, reason, targetPageIndex) {
-        if (!snapshot || snapshot.activeBookId === null) return false;
-        if (activeFormatOfSnapshot(snapshot) !== "pdf") return false;
-        if (snapshot.mode !== "sync" || reason !== "next") return false;
-        if (snapshot.sessionId === null || snapshot.sessionId.trim().length === 0) return false;
-        if (!Number.isSafeInteger(targetPageIndex) || targetPageIndex !== snapshot.pageIndex + 1) return false;
-        return targetPageIndex >= 0 && targetPageIndex < snapshot.pageCount;
-      }
-      async function buildPdfQuestionRequest(input) {
-        const { snapshot, viewer, text: text2 } = input;
-        if (viewer === null) throw new PdfReadError("pdf-unavailable", "PDF page image is unavailable");
-        const rendered = await viewer.renderPageImage(pdfPageImageRenderRequest());
-        const latest = input.latestSnapshot === void 0 ? snapshot : input.latestSnapshot();
-        if (rendered.pageIndex !== snapshot.pageIndex || latest?.activeBookId !== snapshot.activeBookId || latest?.pageIndex !== snapshot.pageIndex) {
-          throw new PdfReadError("pdf-render", "PDF page changed while its image was being rendered");
-        }
-        const pageImage = toPdfPageImagePayload(rendered, activeBookTitleOfSnapshot(snapshot));
-        return { text: text2, pageImage };
-      }
-      async function buildPdfSyncPageRequest(input) {
-        const { snapshot, reason, targetPageIndex, viewer } = input;
-        const base = { pageIndex: targetPageIndex, reason };
-        if (!shouldRenderPdfSyncPageImage(snapshot, reason, targetPageIndex)) return { request: base };
-        try {
-          if (viewer === null) throw new PdfReadError("pdf-unavailable", "PDF page image is unavailable");
-          const rendered = await viewer.renderPageImage(pdfPageImageRenderRequest(targetPageIndex));
-          if (rendered.pageIndex !== targetPageIndex) {
-            throw new PdfReadError("pdf-render", `PDF page image mismatch: expected ${targetPageIndex + 1}, got ${rendered.pageIndex + 1}`);
-          }
-          const pageImage = toPdfPageImagePayload(rendered, activeBookTitleOfSnapshot(snapshot));
-          return { request: { ...base, pageImage } };
-        } catch (error) {
-          return { request: base, imageError: error };
-        }
-      }
-      function pdfImageErrorText(error, t) {
-        if (error instanceof PdfReadError) {
-          if (error.code === "pdf-unavailable") return t("chat.pdfImageNotReady");
-          return t(pdfErrorKeys(error).messageKey);
-        }
-        if (error instanceof Error && error.message.trim().length > 0) return error.message.trim();
-        return t("pdf.errorRender");
-      }
-
       // src/client/SelectionToolbar.tsx
       var React6 = __toESM(require_react(), 1);
       var h6 = React6.createElement;
@@ -48487,7 +48401,6 @@ window.__ModuleLoader__.load({
         const toolbarRef = React13.useRef(null);
         const highlightToolbarRef = React13.useRef(null);
         const readerScrollRef = React13.useRef(null);
-        const pdfViewerRef = React13.useRef(null);
         const importAbortRef = React13.useRef(null);
         const fileInputRef = React13.useRef(null);
         const pageInputRef = React13.useRef(null);
@@ -48927,16 +48840,7 @@ window.__ModuleLoader__.load({
           stateEpochRef.current += 1;
           setTurning(true);
           try {
-            const pageTurn = await buildPdfSyncPageRequest({
-              snapshot: snap,
-              reason,
-              targetPageIndex: index,
-              viewer: pdfViewerRef.current
-            });
-            if (pageTurn.imageError !== void 0 && mountedRef.current && !isAbortError(pageTurn.imageError)) {
-              pushToast("error", t("chat.pdfSyncImageFailed", { page: index + 1 }));
-            }
-            const res = await rpc("page", pageTurn.request);
+            const res = await rpc("page", { pageIndex: index, reason });
             if (!mountedRef.current) return false;
             applyLocalSnapshot(res.snapshot);
             return true;
@@ -49257,26 +49161,8 @@ window.__ModuleLoader__.load({
           try {
             const snap = snapshotRef.current;
             let res;
-            if (snap && activeFormatOfSnapshot(snap) === "pdf") {
-              let request;
-              try {
-                request = await buildPdfQuestionRequest({
-                  snapshot: snap,
-                  viewer: pdfViewerRef.current,
-                  text: text2,
-                  latestSnapshot: () => snapshotRef.current
-                });
-              } catch (error) {
-                if (mountedRef.current && !isAbortError(error)) {
-                  pushToast("error", t("chat.pdfImageFailed", { reason: pdfImageErrorText(error, t) }));
-                }
-                return false;
-              }
-              res = await rpc("sendMessage", request);
-            } else {
-              const referenceIds = snap ? snap.pendingReferences.map((ref) => ref.id) : [];
-              res = await rpc("sendMessage", { text: text2, referenceIds });
-            }
+            const referenceIds = snap && activeFormatOfSnapshot(snap) !== "pdf" ? snap.pendingReferences.map((ref) => ref.id) : [];
+            res = await rpc("sendMessage", { text: text2, referenceIds });
             if (!mountedRef.current) return res.sent;
             stateEpochRef.current += 1;
             setSnapshot((prev) => nextSnapshot(prev, res.snapshot, "local"));
@@ -49681,7 +49567,6 @@ window.__ModuleLoader__.load({
             activeBook && activeBook.format === "pdf" ? /* @__PURE__ */ h13(
               PdfReader,
               {
-                ref: pdfViewerRef,
                 t,
                 bookId: activeBook.id,
                 pageIndex,
@@ -50068,9 +49953,6 @@ window.__ModuleLoader__.load({
         "chat.replyPending": "\u6B63\u5728\u56DE\u590D\u2026",
         "chat.notSent": "\u6D88\u606F\u6CA1\u6709\u53D1\u9001\u6210\u529F\uFF0C\u8BF7\u91CD\u8BD5\u3002",
         "chat.sendFailed": "\u53D1\u9001\u5931\u8D25\uFF1A{reason}",
-        "chat.pdfImageFailed": "\u65E0\u6CD5\u751F\u6210 PDF \u9875\u9762\u56FE\u7247\uFF0C\u6D88\u606F\u672A\u53D1\u9001\uFF1A{reason}",
-        "chat.pdfImageNotReady": "PDF \u9875\u9762\u5C1A\u672A\u5C31\u7EEA\uFF0C\u8BF7\u7B49\u5F85\u9875\u9762\u52A0\u8F7D\u5B8C\u6210\u540E\u91CD\u8BD5\u3002",
-        "chat.pdfSyncImageFailed": "\u5DF2\u7FFB\u5230\u7B2C {page} \u9875\uFF0C\u4F46\u65E0\u6CD5\u751F\u6210\u8BE5\u9875\u56FE\u7247\uFF0C\u81EA\u52A8\u540C\u6B65\u672A\u53D1\u9001\u3002",
         "chat.bindFailed": "\u5207\u6362\u4F1A\u8BDD\u5931\u8D25\uFF1A{reason}",
         "chat.refreshFailed": "\u5237\u65B0\u4F1A\u8BDD\u5217\u8868\u5931\u8D25\uFF1A{reason}",
         "chat.newSessionFailed": "\u65B0\u5EFA\u4F1A\u8BDD\u5931\u8D25\uFF1A{reason}",
@@ -50089,7 +49971,7 @@ window.__ModuleLoader__.load({
         "composer.send": "\u53D1\u9001",
         "composer.sending": "\u53D1\u9001\u4E2D\u2026",
         "composer.hint": "Enter \u53D1\u9001 \xB7 Shift+Enter \u6362\u884C",
-        "composer.pdfHint": "PDF\uFF1A\u63D0\u95EE\u4F1A\u9644\u5E26\u5F53\u524D\u9875\u56FE\u7247\uFF1B\u540C\u6B65\u6A21\u5F0F\u7FFB\u9875\u65F6\u81EA\u52A8\u53D1\u9001\u5F53\u524D\u9875\u56FE\u7247"
+        "composer.pdfHint": "PDF\uFF1A\u63D0\u95EE\u548C\u540C\u6B65\u53EA\u53D1\u9001\u5F53\u524D\u9875\u7801\u7B49\u9605\u8BFB\u5143\u6570\u636E\uFF0C\u4E0D\u9644\u5E26\u9875\u9762\u56FE\u7247\u6216\u6B63\u6587"
       };
       var en = {
         panel: "Reader",
@@ -50303,9 +50185,6 @@ window.__ModuleLoader__.load({
         "chat.replyPending": "Replying\u2026",
         "chat.notSent": "The message was not sent. Please try again.",
         "chat.sendFailed": "Could not send: {reason}",
-        "chat.pdfImageFailed": "Could not create the PDF page image; the message was not sent: {reason}",
-        "chat.pdfImageNotReady": "The PDF page is not ready yet. Wait for it to finish loading and try again.",
-        "chat.pdfSyncImageFailed": "Turned to page {page}, but its image could not be generated; automatic sync was not sent.",
         "chat.bindFailed": "Could not switch sessions: {reason}",
         "chat.refreshFailed": "Could not refresh sessions: {reason}",
         "chat.newSessionFailed": "Could not create a session: {reason}",
@@ -50324,7 +50203,7 @@ window.__ModuleLoader__.load({
         "composer.send": "Send",
         "composer.sending": "Sending\u2026",
         "composer.hint": "Enter to send \xB7 Shift+Enter for a new line",
-        "composer.pdfHint": "PDF: questions include an image of the current page; Sync sends the current page image on next-page turns."
+        "composer.pdfHint": "PDF: questions and Sync send only reading metadata such as the current page number; no page image or body is attached."
       };
       var dictionaries = { zh, en };
 

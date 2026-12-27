@@ -226,9 +226,6 @@ export const zh = {
   'chat.replyPending': '正在回复…',
   'chat.notSent': '消息没有发送成功，请重试。',
   'chat.sendFailed': '发送失败：{reason}',
-  'chat.pdfImageFailed': '无法生成 PDF 页面图片，消息未发送：{reason}',
-  'chat.pdfImageNotReady': 'PDF 页面尚未就绪，请等待页面加载完成后重试。',
-  'chat.pdfSyncImageFailed': '已翻到第 {page} 页，但无法生成该页图片，自动同步未发送。',
   'chat.bindFailed': '切换会话失败：{reason}',
   'chat.refreshFailed': '刷新会话列表失败：{reason}',
   'chat.newSessionFailed': '新建会话失败：{reason}',
@@ -249,7 +246,7 @@ export const zh = {
   'composer.send': '发送',
   'composer.sending': '发送中…',
   'composer.hint': 'Enter 发送 · Shift+Enter 换行',
-  'composer.pdfHint': 'PDF：提问会附带当前页图片；同步模式翻页时自动发送当前页图片',
+  'composer.pdfHint': 'PDF：提问和同步只发送当前页码等阅读元数据，不附带页面图片或正文',
 } as const
 
 export type ReaderKey = keyof typeof zh
@@ -478,9 +475,6 @@ export const en: Record<ReaderKey, string> = {
   'chat.replyPending': 'Replying…',
   'chat.notSent': 'The message was not sent. Please try again.',
   'chat.sendFailed': 'Could not send: {reason}',
-  'chat.pdfImageFailed': 'Could not create the PDF page image; the message was not sent: {reason}',
-  'chat.pdfImageNotReady': 'The PDF page is not ready yet. Wait for it to finish loading and try again.',
-  'chat.pdfSyncImageFailed': 'Turned to page {page}, but its image could not be generated; automatic sync was not sent.',
   'chat.bindFailed': 'Could not switch sessions: {reason}',
   'chat.refreshFailed': 'Could not refresh sessions: {reason}',
   'chat.newSessionFailed': 'Could not create a session: {reason}',
@@ -501,7 +495,7 @@ export const en: Record<ReaderKey, string> = {
   'composer.send': 'Send',
   'composer.sending': 'Sending…',
   'composer.hint': 'Enter to send · Shift+Enter for a new line',
-  'composer.pdfHint': 'PDF: questions include an image of the current page; Sync sends the current page image on next-page turns.',
+  'composer.pdfHint': 'PDF: questions and Sync send only reading metadata such as the current page number; no page image or body is attached.',
 }
 
 export type Translate = (key: ReaderKey, params?: Record<string, unknown>) => string

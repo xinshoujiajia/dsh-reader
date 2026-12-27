@@ -4,6 +4,7 @@
  * React does not re-render the reading pane or lose DOM selection on every tick.
  */
 import type {
+  BookFormat,
   BookSummary,
   ChatMessage,
   ChatSessionSummary,
@@ -12,6 +13,14 @@ import type {
   ReadingReference,
   SyncRecord,
 } from '../shared/contracts'
+
+/** Format of the book currently open in the reader, from the snapshot's book summaries. */
+export function activeFormatOfSnapshot(
+  snapshot: Pick<ReaderSnapshot, 'activeBookId' | 'books'> | null | undefined,
+): BookFormat | null {
+  if (!snapshot || snapshot.activeBookId === null) return null
+  return snapshot.books.find(book => book.id === snapshot.activeBookId)?.format ?? null
+}
 
 function sameBookSummary(a: BookSummary, b: BookSummary): boolean {
   return a.id === b.id && a.title === b.title && a.author === b.author && a.format === b.format

@@ -19,10 +19,9 @@ import {
   READER_PDFJS_PATH,
   READER_RPC_PATH,
 } from '../shared/contracts.ts'
-import type { BookAsset, HighlightColor, PdfPageImage } from '../shared/contracts.ts'
+import type { BookAsset, HighlightColor } from '../shared/contracts.ts'
 import { normalizeImageMediaType } from './core-adapter.ts'
 import { ReaderServiceError, errorShape, isReaderServiceError } from './errors.ts'
-import { validatePdfPageImage } from './pdf-image.ts'
 import { parseByteRange } from './pdf-range.ts'
 import { handlePdfjsRequest, resolvePdfjsAssetsDir } from './pdfjs-assets.ts'
 import type { ReaderService } from './service.ts'
@@ -66,13 +65,6 @@ function optionalStringArray(body: Body, key: string): string[] | undefined {
   if (value === undefined) return undefined
   if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) invalid(`${key} 必须是字符串数组`)
   return value as string[]
-}
-
-/** Optional `pageImage` object; structure is validated before it reaches the service. */
-function optionalPageImage(body: Body): PdfPageImage | undefined {
-  const value = body.pageImage
-  if (value === undefined) return undefined
-  return validatePdfPageImage(value)
 }
 
 function rangeInput(body: Body): { bookId?: string; chapterIndex: number; start: number; end: number } {
@@ -137,11 +129,9 @@ async function dispatch(op: string, body: Body, service: ReaderService): Promise
       const pageIndex = requiredInt(body, 'pageIndex')
       const reason = body.reason
       if (reason !== 'next' && reason !== 'prev' && reason !== 'jump') invalid('reason 必须是 "next"、"prev" 或 "jump"')
-      const pageImage = optionalPageImage(body)
       return service.page({
         pageIndex,
         reason,
-        ...(pageImage === undefined ? {} : { pageImage }),
       })
     }
     case 'setMode': {
@@ -170,11 +160,9 @@ async function dispatch(op: string, body: Body, service: ReaderService): Promise
     case 'sendMessage': {
       const text = requiredString(body, 'text')
       const referenceIds = optionalStringArray(body, 'referenceIds')
-      const pageImage = optionalPageImage(body)
       return service.sendMessage({
         text,
         ...(referenceIds === undefined ? {} : { referenceIds }),
-        ...(pageImage === undefined ? {} : { pageImage }),
       })
     }
     case 'cancelTurn':

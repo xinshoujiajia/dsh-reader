@@ -3,7 +3,6 @@ import test from 'node:test'
 import type { Book, ReaderSnapshot, ResolvedRange } from '../../src/shared/contracts.ts'
 import { TITLE_PREFIX_CHAT, TITLE_PREFIX_SYNC, TITLE_PREFIX_USER } from '../../src/shared/contracts.ts'
 import {
-  CHAT_PAGE_TEXT_MAX_CHARS,
   buildChatPrompt,
   buildSyncPrompt,
 } from '../../src/host/prompt.ts'
@@ -78,7 +77,7 @@ function fakeReference(overrides: Partial<ResolvedRange & { bookTitle?: string }
   }
 }
 
-test('buildChatPrompt includes reading context, current page, resolved quotes, and marks user text', () => {
+test('buildChatPrompt includes compact metadata and resolved quotes, but not the current page text', () => {
   const prompt = buildChatPrompt({
     snapshot: fakeSnapshot({ pendingReferences: [] }),
     book: fakeBook(),
@@ -90,12 +89,13 @@ test('buildChatPrompt includes reading context, current page, resolved quotes, a
   assert.ok(prompt.startsWith(`What does this mean?\n\n${TITLE_PREFIX_CHAT}`))
   assert.ok(!prompt.includes(TITLE_PREFIX_USER), 'the legacy user marker is no longer written')
   assert.equal(prompt.split('What does this mean?').length - 1, 1, 'user text appears once, at the very start')
-  assert.ok(prompt.includes('书名：《A Book》'))
-  assert.ok(prompt.includes('第 1 / 10 页'))
+  assert.ok(prompt.includes('书名：《A Book》 · bookId：book-1'))
+  assert.ok(prompt.includes('第 1 / 10 页（pageIndex 0）'))
   assert.ok(prompt.includes('章节：Chapter One'))
   assert.ok(prompt.includes('进度：10.0%'))
-  assert.ok(prompt.includes('当前页（字符 0–100）'))
-  assert.ok(prompt.includes('PAGE TEXT BODY'))
+  assert.ok(prompt.includes('当前页字符范围：0–100'))
+  assert.ok(prompt.includes('reader_read_page({ bookId: "book-1", pageIndex: 0 })'))
+  assert.ok(!prompt.includes('PAGE TEXT BODY'), 'current page text is not embedded; the agent reads it with a tool')
   assert.ok(prompt.includes('[引用 1]'))
   assert.ok(prompt.includes('章节：Chapter Two'))
   assert.ok(prompt.includes('第 5 页'))
@@ -107,27 +107,24 @@ test('buildChatPrompt includes reading context, current page, resolved quotes, a
   const markerIndex = prompt.indexOf(TITLE_PREFIX_CHAT)
   assert.equal(prompt.slice(0, markerIndex).trim(), 'What does this mean?')
   assert.ok(prompt.indexOf('QUOTED TEXT HERE') > markerIndex, 'quotes live inside the context block after the marker')
-  assert.ok(prompt.indexOf('PAGE TEXT BODY') > markerIndex)
   assert.ok(!prompt.includes(TITLE_PREFIX_USER))
 })
 
-test('buildChatPrompt labels quotes from other books and truncates oversized page text with a notice', () => {
-  const longText = 'x'.repeat(CHAT_PAGE_TEXT_MAX_CHARS + 500)
+test('buildChatPrompt never embeds large page text and still labels quotes from other books', () => {
+  const pageText = 'lorem ipsum dolor sit amet '.repeat(1000)
   const prompt = buildChatPrompt({
     snapshot: fakeSnapshot(),
     book: fakeBook(),
-    page: fakePage({ text: longText }),
+    page: fakePage({ text: pageText }),
     references: [fakeReference({ bookId: 'other-book-1', bookTitle: 'Other Book' })],
     userText: 'question',
   })
   assert.ok(prompt.startsWith(`question\n\n${TITLE_PREFIX_CHAT}`))
   assert.ok(prompt.includes('书名：《Other Book》'))
-  assert.ok(prompt.includes(`完整页面共 ${longText.length} 个字符`))
-  assert.ok(prompt.includes('已截断'))
-  assert.ok(prompt.includes('reader_read_page'))
-  // The full oversized page is not embedded; only the bounded prefix plus the notice.
-  assert.ok(!prompt.includes(longText))
-  assert.ok(prompt.includes('x'.repeat(CHAT_PAGE_TEXT_MAX_CHARS - 1) + '…'))
+  assert.ok(prompt.includes('reader_read_page({ bookId: "book-1", pageIndex: 0 })'))
+  assert.ok(!prompt.includes('lorem ipsum'), 'no prefix of the page text is embedded either')
+  assert.ok(!prompt.includes('已截断'), 'there is no page-text truncation notice to emit')
+  assert.ok(prompt.length < 600, 'the context stays bounded by metadata and selected quotes')
 })
 
 test('buildChatPrompt without an active book is concise and carries only the note, any quotes, and the user text', () => {
@@ -159,7 +156,7 @@ test('buildChatPrompt without an active book is concise and carries only the not
   assert.equal(withQuote.slice(0, withQuote.indexOf(TITLE_PREFIX_CHAT)).trim(), 'Explain')
 })
 
-test('buildSyncPrompt labels the automatic sync first, puts the sync marker on the second line, and carries page text plus guidance', () => {
+test('buildSyncPrompt labels the automatic sync first, puts the sync marker on the second line, and points to the page tool instead of carrying page text', () => {
   const prompt = buildSyncPrompt({ book: fakeBook(), page: fakePage({ pageIndex: 2, progress: 0.3 }) })
   const lines = prompt.split('\n')
   // First line identifies automatic origin and page so a new session's auto title is readable.
@@ -174,7 +171,10 @@ test('buildSyncPrompt labels the automatic sync first, puts the sync marker on t
   assert.ok(header.includes('章节：Chapter One'))
   assert.ok(header.includes('进度：30.0%'))
   const body = lines.slice(3).join('\n')
-  assert.ok(body.includes('PAGE TEXT BODY'))
+  assert.ok(!prompt.includes('PAGE TEXT BODY'), 'sync sends metadata only; the agent reads the page body itself')
+  assert.ok(body.includes('当前页正文未随消息附带'))
+  assert.ok(body.includes('reader_read_page({ bookId: "book-1", pageIndex: 2 })'))
+  assert.ok(body.includes('读取第 3 页正文'))
   assert.ok(prompt.includes('自动发送'))
   assert.ok(prompt.includes('并非用户手写提问'))
   assert.ok(prompt.includes('不要复述整页'))

@@ -28,8 +28,27 @@ export interface PdfPageDetail {
   progress: number
 }
 
+/** On-demand text-layer projection of one fixed-layout PDF page (no OCR; empty when no text layer). */
+export interface PdfPageTextDetail {
+  format: 'pdf'
+  bookId: string
+  bookTitle: string
+  pageIndex: number
+  pageCount: number
+  progress: number
+  /** Extracted text layer, bounded to READER_LIMITS.maxReadChars; empty for scanned/image-only pages. */
+  text: string
+  totalChars: number
+  truncated: boolean
+  hasTextLayer: boolean
+  note?: string
+}
+
 /** Text page detail for EPUB/Markdown, or PDF metadata for fixed-layout books. */
 export type ReaderVisiblePage = ReaderPageDetail | PdfPageDetail
+
+/** Page payload returned by `reader_read_page`: text page detail or an on-demand PDF text-layer view. */
+export type ReaderReadablePage = ReaderPageDetail | PdfPageTextDetail
 
 export interface ReaderChapterSlice {
   bookId: string

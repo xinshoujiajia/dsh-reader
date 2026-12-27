@@ -216,10 +216,12 @@ test('PDF import streams to source.pdf, stores small book metadata, commits stat
     assert.equal(opened.chapterTitle, 'plain')
     assert.equal(opened.progress, 0.5)
 
-    await assert.rejects(
-      () => t.service.readPage({ bookId: second.book.id }),
-      (error: any) => error.code === 'pdf-no-text',
-    )
+    const textPage = await t.service.readPage({ bookId: second.book.id })
+    if (!('hasTextLayer' in textPage.page)) throw new Error('expected a PDF text-layer page detail')
+    assert.equal(textPage.page.format, 'pdf')
+    assert.equal(textPage.page.text, '')
+    assert.equal(textPage.page.hasTextLayer, false, 'a blank PDF page has no text layer')
+    assert.match(textPage.page.note ?? '', /没有可提取的文本层/)
     const md = await t.service.importBook({ filename: 'text.md', dataBase64: toBase64(markdownFixture()) })
     await assert.rejects(
       () => t.service.getPdfMeta(md.book.id),
@@ -365,7 +367,7 @@ test('PDF import cleans temporary files when the upload stream errors or the req
   }
 })
 
-test('PDF page turns persist pageIndex and snapshot metadata; sync without an image records failure and never sends text', async () => {
+test('PDF page turns persist pageIndex and snapshot metadata; sync sends target-page metadata without an image', async () => {
   const t = await createTestService()
   try {
     const imported = await t.service.importPdf({
@@ -391,11 +393,13 @@ test('PDF page turns persist pageIndex and snapshot metadata; sync without an im
     assert.equal(moved.snapshot.chapterIndex, null)
     assert.equal(moved.snapshot.chapterTitle, 'Paged PDF')
     assert.equal(moved.snapshot.progress, 0.5)
-    // A bound sync-mode PDF turn without a page image is a failed sync, never a text prompt.
+    // A bound sync-mode PDF turn sends metadata only; no page image is needed or attached.
     assert.equal(moved.snapshot.lastSync?.pageIndex, 1)
-    assert.equal(moved.snapshot.lastSync?.status, 'failed')
-    assert.match(moved.snapshot.lastSync?.message ?? '', /缺少当前页图片/)
-    assert.equal(t.bridge.promptCalls.length, 0, 'PDF pages never send text-only sync prompts')
+    assert.equal(moved.snapshot.lastSync?.status, 'sent')
+    assert.equal(t.bridge.promptCalls.length, 1)
+    assert.equal(t.bridge.promptCalls[0]!.image, undefined, 'PDF sync never attaches an image')
+    assert.ok(t.bridge.promptCalls[0]!.text.includes('位置：第 2 / 4 页') || t.bridge.promptCalls[0]!.text.includes('第 2 / 4 页 · 书名'))
+    assert.ok(t.bridge.promptCalls[0]!.text.includes('未附带页面图片或正文'))
     assert.ok(moved.snapshot.revision > revisionBefore)
     const state = JSON.parse(await readFile(path.join(t.dataDir, 'state.json'), 'utf8'))
     assert.equal(state.pageIndex, 1)
@@ -407,13 +411,13 @@ test('PDF page turns persist pageIndex and snapshot metadata; sync without an im
     await assert.rejects(() => t.service.page({ pageIndex: 4, reason: 'jump' }), (error: any) => error.code === 'page-invalid')
     await assert.rejects(() => t.service.page({ pageIndex: -1, reason: 'jump' }), (error: any) => error.code === 'page-invalid')
     assert.equal((await t.service.getSnapshot()).pageIndex, 1)
-    assert.equal(t.bridge.promptCalls.length, 0)
+    assert.equal(t.bridge.promptCalls.length, 1)
 
     // A non-consecutive next is not a sync and keeps the previous lastSync record.
     const jumped = await t.service.page({ pageIndex: 3, reason: 'next' })
     assert.equal(jumped.snapshot.pageIndex, 3)
     assert.equal(jumped.snapshot.lastSync?.pageIndex, 1, 'non-consecutive next keeps the previous record')
-    assert.equal(t.bridge.promptCalls.length, 0)
+    assert.equal(t.bridge.promptCalls.length, 1)
   } finally {
     await t.cleanup()
   }

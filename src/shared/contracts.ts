@@ -171,9 +171,9 @@ export interface PdfMetadata {
 export type PdfPageImageMediaType = 'image/jpeg' | 'image/png'
 
 /**
- * One rendered PDF page image attached to a PDF chat or sync prompt.
- * `data` is raw base64 (no `data:` prefix); the reader renders the page itself
- * from the PDF document rather than capturing the UI.
+ * Optional image attachment shape accepted by the low-level `SessionBridge`.
+ * Reader chat and sync flows never construct one: they send text metadata only.
+ * `data` is raw base64 (no `data:` prefix).
  */
 export interface PdfPageImage {
   mediaType: PdfPageImageMediaType
@@ -357,7 +357,7 @@ export interface RpcMethods {
     res: { snapshot: ReaderSnapshot }
   }
   page: {
-    req: { pageIndex: number; reason: PageTurnReason; pageImage?: PdfPageImage }
+    req: { pageIndex: number; reason: PageTurnReason }
     res: { snapshot: ReaderSnapshot }
   }
   setMode: {
@@ -389,7 +389,7 @@ export interface RpcMethods {
     res: { snapshot: ReaderSnapshot }
   }
   sendMessage: {
-    req: { text: string; referenceIds?: string[]; pageImage?: PdfPageImage }
+    req: { text: string; referenceIds?: string[] }
     res: { snapshot: ReaderSnapshot; chat: ChatSnapshot; sent: boolean }
   }
   cancelTurn: {
@@ -426,9 +426,6 @@ export const READER_LIMITS = {
   maxAssetBytes: 16 * 1024 * 1024,
   maxBookAssetBytes: 64 * 1024 * 1024,
   maxMathChars: 4000,
-  /** Decoded byte cap for one rendered PDF page image sent as a chat attachment. */
-  maxPageImageBytes: 16 * 1024 * 1024,
-  maxPageImageNameChars: 120,
 } as const
 
 /** Bounded PDF metadata extraction. These are metadata quality limits, never a file-size cap. */

@@ -41774,10 +41774,7 @@ var READER_LIMITS = {
   maxReferenceChars: 6e3,
   maxAssetBytes: 16 * 1024 * 1024,
   maxBookAssetBytes: 64 * 1024 * 1024,
-  maxMathChars: 4e3,
-  /** Decoded byte cap for one rendered PDF page image sent as a chat attachment. */
-  maxPageImageBytes: 16 * 1024 * 1024,
-  maxPageImageNameChars: 120
+  maxMathChars: 4e3
 };
 var PDF_LIMITS = {
   maxOutlineEntries: 2e3,
@@ -62080,8 +62077,8 @@ function protectMarkdownMath(input) {
       i++;
       continue;
     }
-    const open3 = /^\s{0,3}\$\$/.exec(line);
-    if (open3) {
+    const open4 = /^\s{0,3}\$\$/.exec(line);
+    if (open4) {
       const startCol = line.indexOf("$$") + 2;
       let endLine = i;
       let endCol = -1;
@@ -62636,11 +62633,11 @@ function collectMarkdownBlocks(source, mathEntries, assets) {
     pos = closeIdx + 1;
   };
   const listEntry = (quote, depth) => {
-    const open3 = tokens[pos];
-    const ordered = open3?.type === "ordered_list_open";
+    const open4 = tokens[pos];
+    const ordered = open4?.type === "ordered_list_open";
     let startIndex = 1;
     if (ordered) {
-      const raw = Number(open3?.attrGet("start") ?? "1");
+      const raw = Number(open4?.attrGet("start") ?? "1");
       if (Number.isFinite(raw) && raw >= 1) startIndex = Math.floor(raw);
     }
     pos++;
@@ -64462,6 +64459,151 @@ function errorShape(error, fallbackCode = "internal-error") {
   return { code: fallbackCode, message: String(error) };
 }
 
+// src/host/pdf-range.ts
+var INVALID = { ok: false };
+function parseByteRange(header, size) {
+  if (!Number.isSafeInteger(size) || size <= 0) return INVALID;
+  if (header === null) return { ok: true, start: 0, end: size - 1, partial: false };
+  if (header.length === 0 || header.length > 256) return INVALID;
+  const unit = /^\s*bytes\s*=\s*(.*)$/i.exec(header);
+  if (unit === null) return INVALID;
+  const spec = unit[1].trim();
+  if (spec.length === 0 || spec.includes(",") || /\s/.test(spec)) return INVALID;
+  if (spec.startsWith("-")) {
+    const digits = spec.slice(1);
+    if (!/^\d+$/.test(digits)) return INVALID;
+    const suffix = Number(digits);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return INVALID;
+    const start2 = Math.max(0, size - suffix);
+    return { ok: true, start: start2, end: size - 1, partial: true };
+  }
+  const match2 = /^(\d+)-(\d*)$/.exec(spec);
+  if (match2 === null) return INVALID;
+  const start = Number(match2[1]);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= size) return INVALID;
+  if (match2[2] === "") {
+    return { ok: true, start, end: size - 1, partial: true };
+  }
+  const requestedEnd = Number(match2[2]);
+  if (!Number.isSafeInteger(requestedEnd) || requestedEnd < start) return INVALID;
+  return { ok: true, start, end: Math.min(requestedEnd, size - 1), partial: true };
+}
+
+// src/host/pdfjs-assets.ts
+import { existsSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+var PREFIX_RULES = [
+  { prefix: "cmaps/", extensions: [".bcmap"] },
+  { prefix: "standard_fonts/", extensions: [".pfb", ".ttf", ".otf", ".ttc"] },
+  { prefix: "wasm/", extensions: [".wasm", ".js"] }
+];
+var SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+var MISSING_CODES = /* @__PURE__ */ new Set(["ENOENT", "ENOTDIR", "EISDIR"]);
+function isAllowedPdfjsPath(relativePath) {
+  if (relativePath === "worker.mjs") return true;
+  for (const rule of PREFIX_RULES) {
+    if (!relativePath.startsWith(rule.prefix)) continue;
+    const rest = relativePath.slice(rule.prefix.length);
+    const segments = rest.split("/");
+    if (segments.length !== 1) return false;
+    const segment = segments[0];
+    if (!SEGMENT_PATTERN.test(segment)) return false;
+    const lower = segment.toLowerCase();
+    return rule.extensions.some((extension) => lower.endsWith(extension) && lower.length > extension.length);
+  }
+  return false;
+}
+function contentTypeFor(relativePath) {
+  const lower = relativePath.toLowerCase();
+  if (lower.endsWith(".mjs") || lower.endsWith(".js")) return "text/javascript; charset=utf-8";
+  if (lower.endsWith(".wasm")) return "application/wasm";
+  if (lower.endsWith(".ttf")) return "font/ttf";
+  if (lower.endsWith(".otf")) return "font/otf";
+  if (lower.endsWith(".ttc")) return "font/collection";
+  return "application/octet-stream";
+}
+function resolvePdfjsAssetsDir() {
+  const override = process.env.DSH_READER_PDFJS_DIR;
+  if (typeof override === "string" && override.trim().length > 0) return path.resolve(override);
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.join(here, "pdfjs"),
+    path.join(here, "..", "dist", "pdfjs"),
+    path.join(here, "..", "..", "dist", "pdfjs")
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
+}
+function pdfjsError(status, code2, message, head, extraHeaders = {}) {
+  const body = JSON.stringify({ ok: false, error: { code: code2, message } });
+  return new Response(head ? null : body, {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      ...extraHeaders
+    }
+  });
+}
+function failureCode(error) {
+  return error?.code;
+}
+async function handlePdfjsRequest(request, root2 = resolvePdfjsAssetsDir()) {
+  const method = request.method.toUpperCase();
+  const head = method === "HEAD";
+  if (method !== "GET" && !head) {
+    return pdfjsError(405, "method-not-allowed", "\u4EC5\u652F\u6301 GET/HEAD \u8BF7\u6C42", false, { Allow: "GET, HEAD" });
+  }
+  let relativePath;
+  try {
+    relativePath = new URL(request.url, "http://localhost").searchParams.get("path");
+  } catch {
+    relativePath = null;
+  }
+  if (relativePath === null || !isAllowedPdfjsPath(relativePath)) {
+    return pdfjsError(404, "pdfjs-asset-not-found", "PDF.js \u8D44\u6E90\u4E0D\u5B58\u5728", head);
+  }
+  const base = path.resolve(root2);
+  const target = path.resolve(base, ...relativePath.split("/"));
+  if (target === base || !target.startsWith(base + path.sep)) {
+    return pdfjsError(404, "pdfjs-asset-not-found", "PDF.js \u8D44\u6E90\u4E0D\u5B58\u5728", head);
+  }
+  const headers = {
+    "Content-Type": contentTypeFor(relativePath),
+    "Cache-Control": "private, no-cache",
+    "X-Content-Type-Options": "nosniff"
+  };
+  if (head) {
+    try {
+      const info = await stat(target);
+      if (!info.isFile()) return pdfjsError(404, "pdfjs-asset-not-found", "PDF.js \u8D44\u6E90\u4E0D\u5B58\u5728", true);
+      return new Response(null, { status: 200, headers: { ...headers, "Content-Length": String(info.size) } });
+    } catch (error) {
+      if (MISSING_CODES.has(failureCode(error))) {
+        return pdfjsError(404, "pdfjs-asset-not-found", "PDF.js \u8D44\u6E90\u4E0D\u5B58\u5728", true);
+      }
+      return pdfjsError(500, "pdfjs-asset-unavailable", "PDF.js \u8D44\u6E90\u6682\u65F6\u4E0D\u53EF\u7528", true);
+    }
+  }
+  try {
+    const bytes = await readFile(target);
+    return new Response(bytes, {
+      status: 200,
+      headers: { ...headers, "Content-Length": String(bytes.byteLength) }
+    });
+  } catch (error) {
+    if (MISSING_CODES.has(failureCode(error))) {
+      return pdfjsError(404, "pdfjs-asset-not-found", "PDF.js \u8D44\u6E90\u4E0D\u5B58\u5728", false);
+    }
+    return pdfjsError(500, "pdfjs-asset-unavailable", "PDF.js \u8D44\u6E90\u6682\u65F6\u4E0D\u53EF\u7528", false);
+  }
+}
+
 // src/host/session-bridge.ts
 import { mkdir } from "node:fs/promises";
 import { randomUUID as nodeRandomUUID } from "node:crypto";
@@ -64839,212 +64981,6 @@ var DshSessionBridge = class {
     return true;
   }
 };
-
-// src/host/pdf-image.ts
-var PAGE_IMAGE_MEDIA_TYPES = ["image/jpeg", "image/png"];
-var BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
-var MAX_PAGE_IMAGE_EDGE = 1e5;
-function invalid(message) {
-  throw new ReaderServiceError("invalid-image", message);
-}
-function optionalEdge(value, field) {
-  if (value === void 0) return void 0;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0 || value > MAX_PAGE_IMAGE_EDGE) {
-    invalid(`pageImage.${field} \u5FC5\u987B\u662F 1\u2013${MAX_PAGE_IMAGE_EDGE} \u4E4B\u95F4\u7684\u6574\u6570`);
-  }
-  return value;
-}
-function validName(value) {
-  if (value === void 0) return void 0;
-  if (typeof value !== "string") invalid("pageImage.name \u5FC5\u987B\u662F\u5B57\u7B26\u4E32");
-  const name2 = value.trim();
-  if (name2.length === 0) invalid("pageImage.name \u4E0D\u80FD\u4E3A\u7A7A");
-  if (name2.length > READER_LIMITS.maxPageImageNameChars) {
-    invalid(`pageImage.name \u8FC7\u957F\uFF08\u4E0A\u9650 ${READER_LIMITS.maxPageImageNameChars} \u4E2A\u5B57\u7B26\uFF09`);
-  }
-  if (name2 === "." || name2 === ".." || /[\\/:\u0000-\u001f\u007f]/.test(name2)) {
-    invalid("pageImage.name \u4E0D\u80FD\u662F\u8DEF\u5F84\u6216\u5305\u542B\u8DEF\u5F84\u5206\u9694\u7B26/\u63A7\u5236\u5B57\u7B26");
-  }
-  return name2;
-}
-function validatePdfPageImage(value) {
-  if (!isRecord(value)) invalid("pageImage \u5FC5\u987B\u662F\u5305\u542B mediaType \u4E0E data \u7684\u5BF9\u8C61");
-  const mediaType = value.mediaType;
-  if (typeof mediaType !== "string" || !PAGE_IMAGE_MEDIA_TYPES.includes(mediaType)) {
-    invalid('pageImage.mediaType \u4EC5\u652F\u6301 "image/jpeg" \u6216 "image/png"');
-  }
-  const rawData = value.data;
-  if (typeof rawData !== "string") invalid("pageImage.data \u5FC5\u987B\u662F Base64 \u5B57\u7B26\u4E32");
-  const data2 = rawData.replace(/\s+/g, "");
-  if (data2.length === 0) invalid("pageImage.data \u4E0D\u80FD\u4E3A\u7A7A");
-  if (data2.length % 4 !== 0 || !BASE64_PATTERN.test(data2)) {
-    invalid("pageImage.data \u4E0D\u662F\u6709\u6548\u7684 Base64 \u7F16\u7801");
-  }
-  const padding = data2.endsWith("==") ? 2 : data2.endsWith("=") ? 1 : 0;
-  const estimatedBytes = Math.floor(data2.length * 3 / 4) - padding;
-  if (estimatedBytes <= 0) invalid("pageImage.data \u4E0D\u80FD\u4E3A\u7A7A");
-  const maxBytes = READER_LIMITS.maxPageImageBytes;
-  if (estimatedBytes > maxBytes) {
-    invalid(
-      `\u9875\u9762\u56FE\u7247\u8FC7\u5927\uFF1A\u89E3\u7801\u540E\u7EA6 ${(estimatedBytes / 1024 / 1024).toFixed(1)} MB\uFF0C\u4E0A\u9650\u4E3A ${maxBytes / 1024 / 1024} MB`
-    );
-  }
-  const name2 = validName(value.name);
-  const width = optionalEdge(value.width, "width");
-  const height = optionalEdge(value.height, "height");
-  return {
-    mediaType,
-    data: data2,
-    ...name2 === void 0 ? {} : { name: name2 },
-    ...width === void 0 ? {} : { width },
-    ...height === void 0 ? {} : { height }
-  };
-}
-
-// src/host/pdf-range.ts
-var INVALID = { ok: false };
-function parseByteRange(header, size) {
-  if (!Number.isSafeInteger(size) || size <= 0) return INVALID;
-  if (header === null) return { ok: true, start: 0, end: size - 1, partial: false };
-  if (header.length === 0 || header.length > 256) return INVALID;
-  const unit = /^\s*bytes\s*=\s*(.*)$/i.exec(header);
-  if (unit === null) return INVALID;
-  const spec = unit[1].trim();
-  if (spec.length === 0 || spec.includes(",") || /\s/.test(spec)) return INVALID;
-  if (spec.startsWith("-")) {
-    const digits = spec.slice(1);
-    if (!/^\d+$/.test(digits)) return INVALID;
-    const suffix = Number(digits);
-    if (!Number.isSafeInteger(suffix) || suffix <= 0) return INVALID;
-    const start2 = Math.max(0, size - suffix);
-    return { ok: true, start: start2, end: size - 1, partial: true };
-  }
-  const match2 = /^(\d+)-(\d*)$/.exec(spec);
-  if (match2 === null) return INVALID;
-  const start = Number(match2[1]);
-  if (!Number.isSafeInteger(start) || start < 0 || start >= size) return INVALID;
-  if (match2[2] === "") {
-    return { ok: true, start, end: size - 1, partial: true };
-  }
-  const requestedEnd = Number(match2[2]);
-  if (!Number.isSafeInteger(requestedEnd) || requestedEnd < start) return INVALID;
-  return { ok: true, start, end: Math.min(requestedEnd, size - 1), partial: true };
-}
-
-// src/host/pdfjs-assets.ts
-import { existsSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-var PREFIX_RULES = [
-  { prefix: "cmaps/", extensions: [".bcmap"] },
-  { prefix: "standard_fonts/", extensions: [".pfb", ".ttf", ".otf", ".ttc"] },
-  { prefix: "wasm/", extensions: [".wasm", ".js"] }
-];
-var SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-var MISSING_CODES = /* @__PURE__ */ new Set(["ENOENT", "ENOTDIR", "EISDIR"]);
-function isAllowedPdfjsPath(relativePath) {
-  if (relativePath === "worker.mjs") return true;
-  for (const rule of PREFIX_RULES) {
-    if (!relativePath.startsWith(rule.prefix)) continue;
-    const rest = relativePath.slice(rule.prefix.length);
-    const segments = rest.split("/");
-    if (segments.length !== 1) return false;
-    const segment = segments[0];
-    if (!SEGMENT_PATTERN.test(segment)) return false;
-    const lower = segment.toLowerCase();
-    return rule.extensions.some((extension) => lower.endsWith(extension) && lower.length > extension.length);
-  }
-  return false;
-}
-function contentTypeFor(relativePath) {
-  const lower = relativePath.toLowerCase();
-  if (lower.endsWith(".mjs") || lower.endsWith(".js")) return "text/javascript; charset=utf-8";
-  if (lower.endsWith(".wasm")) return "application/wasm";
-  if (lower.endsWith(".ttf")) return "font/ttf";
-  if (lower.endsWith(".otf")) return "font/otf";
-  if (lower.endsWith(".ttc")) return "font/collection";
-  return "application/octet-stream";
-}
-function resolvePdfjsAssetsDir() {
-  const override = process.env.DSH_READER_PDFJS_DIR;
-  if (typeof override === "string" && override.trim().length > 0) return path.resolve(override);
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.join(here, "pdfjs"),
-    path.join(here, "..", "dist", "pdfjs"),
-    path.join(here, "..", "..", "dist", "pdfjs")
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return candidates[0];
-}
-function pdfjsError(status, code2, message, head, extraHeaders = {}) {
-  const body = JSON.stringify({ ok: false, error: { code: code2, message } });
-  return new Response(head ? null : body, {
-    status,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff",
-      ...extraHeaders
-    }
-  });
-}
-function failureCode(error) {
-  return error?.code;
-}
-async function handlePdfjsRequest(request, root2 = resolvePdfjsAssetsDir()) {
-  const method = request.method.toUpperCase();
-  const head = method === "HEAD";
-  if (method !== "GET" && !head) {
-    return pdfjsError(405, "method-not-allowed", "\u4EC5\u652F\u6301 GET/HEAD \u8BF7\u6C42", false, { Allow: "GET, HEAD" });
-  }
-  let relativePath;
-  try {
-    relativePath = new URL(request.url, "http://localhost").searchParams.get("path");
-  } catch {
-    relativePath = null;
-  }
-  if (relativePath === null || !isAllowedPdfjsPath(relativePath)) {
-    return pdfjsError(404, "pdfjs-asset-not-found", "PDF.js \u8D44\u6E90\u4E0D\u5B58\u5728", head);
-  }
-  const base = path.resolve(root2);
-  const target = path.resolve(base, ...relativePath.split("/"));
-  if (target === base || !target.startsWith(base + path.sep)) {
-    return pdfjsError(404, "pdfjs-asset-not-found", "PDF.js \u8D44\u6E90\u4E0D\u5B58\u5728", head);
-  }
-  const headers = {
-    "Content-Type": contentTypeFor(relativePath),
-    "Cache-Control": "private, no-cache",
-    "X-Content-Type-Options": "nosniff"
-  };
-  if (head) {
-    try {
-      const info = await stat(target);
-      if (!info.isFile()) return pdfjsError(404, "pdfjs-asset-not-found", "PDF.js \u8D44\u6E90\u4E0D\u5B58\u5728", true);
-      return new Response(null, { status: 200, headers: { ...headers, "Content-Length": String(info.size) } });
-    } catch (error) {
-      if (MISSING_CODES.has(failureCode(error))) {
-        return pdfjsError(404, "pdfjs-asset-not-found", "PDF.js \u8D44\u6E90\u4E0D\u5B58\u5728", true);
-      }
-      return pdfjsError(500, "pdfjs-asset-unavailable", "PDF.js \u8D44\u6E90\u6682\u65F6\u4E0D\u53EF\u7528", true);
-    }
-  }
-  try {
-    const bytes = await readFile(target);
-    return new Response(bytes, {
-      status: 200,
-      headers: { ...headers, "Content-Length": String(bytes.byteLength) }
-    });
-  } catch (error) {
-    if (MISSING_CODES.has(failureCode(error))) {
-      return pdfjsError(404, "pdfjs-asset-not-found", "PDF.js \u8D44\u6E90\u4E0D\u5B58\u5728", false);
-    }
-    return pdfjsError(500, "pdfjs-asset-unavailable", "PDF.js \u8D44\u6E90\u6682\u65F6\u4E0D\u53EF\u7528", false);
-  }
-}
 
 // src/host/store.ts
 import { mkdir as mkdir2, open, readFile as readFile2, readdir, rename, rm, stat as stat2, writeFile } from "node:fs/promises";
@@ -65540,35 +65476,30 @@ var MAX_RPC_BODY_BYTES = Math.ceil(READER_LIMITS.maxImportBytes * 4 / 3) + 2 * 1
 function protocolError(status, code2, message) {
   return Response.json({ ok: false, error: { code: code2, message } }, { status });
 }
-function invalid2(message) {
+function invalid(message) {
   throw new ReaderServiceError("invalid-request", message);
 }
 function requiredString(body, key) {
   const value = body[key];
-  if (typeof value !== "string" || value.length === 0) invalid2(`${key} \u5FC5\u987B\u662F\u975E\u7A7A\u5B57\u7B26\u4E32`);
+  if (typeof value !== "string" || value.length === 0) invalid(`${key} \u5FC5\u987B\u662F\u975E\u7A7A\u5B57\u7B26\u4E32`);
   return value;
 }
 function optionalString(body, key) {
   const value = body[key];
   if (value === void 0) return void 0;
-  if (typeof value !== "string" || value.length === 0) invalid2(`${key} \u5FC5\u987B\u662F\u975E\u7A7A\u5B57\u7B26\u4E32`);
+  if (typeof value !== "string" || value.length === 0) invalid(`${key} \u5FC5\u987B\u662F\u975E\u7A7A\u5B57\u7B26\u4E32`);
   return value;
 }
 function requiredInt(body, key) {
   const value = body[key];
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) invalid2(`${key} \u5FC5\u987B\u662F\u6574\u6570`);
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) invalid(`${key} \u5FC5\u987B\u662F\u6574\u6570`);
   return value;
 }
 function optionalStringArray(body, key) {
   const value = body[key];
   if (value === void 0) return void 0;
-  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) invalid2(`${key} \u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u6570\u7EC4`);
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) invalid(`${key} \u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u6570\u7EC4`);
   return value;
-}
-function optionalPageImage(body) {
-  const value = body.pageImage;
-  if (value === void 0) return void 0;
-  return validatePdfPageImage(value);
 }
 function rangeInput(body) {
   const bookId = optionalString(body, "bookId");
@@ -65585,14 +65516,14 @@ async function dispatch(op, body, service) {
       return service.bootstrap();
     case "getState": {
       const withChat = body.withChat;
-      if (withChat !== void 0 && typeof withChat !== "boolean") invalid2("withChat \u5FC5\u987B\u662F\u5E03\u5C14\u503C");
+      if (withChat !== void 0 && typeof withChat !== "boolean") invalid("withChat \u5FC5\u987B\u662F\u5E03\u5C14\u503C");
       return service.getState(withChat === true);
     }
     case "listSessions":
       return { sessions: await service.listSessions() };
     case "bindSession": {
       const sessionId = body.sessionId;
-      if (sessionId !== null && typeof sessionId !== "string") invalid2("sessionId \u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u6216 null");
+      if (sessionId !== null && typeof sessionId !== "string") invalid("sessionId \u5FC5\u987B\u662F\u5B57\u7B26\u4E32\u6216 null");
       return service.bindSession(sessionId);
     }
     case "createSession": {
@@ -65602,7 +65533,7 @@ async function dispatch(op, body, service) {
     case "importBook": {
       const filename = requiredString(body, "filename");
       const dataBase64 = body.dataBase64;
-      if (typeof dataBase64 !== "string") invalid2("dataBase64 \u5FC5\u987B\u662F\u5B57\u7B26\u4E32");
+      if (typeof dataBase64 !== "string") invalid("dataBase64 \u5FC5\u987B\u662F\u5B57\u7B26\u4E32");
       const compact = dataBase64.replace(/\s+/g, "");
       const estimated = Math.floor(compact.length * 3 / 4);
       if (estimated > READER_LIMITS.maxImportBytes + 2) {
@@ -65628,17 +65559,15 @@ async function dispatch(op, body, service) {
     case "page": {
       const pageIndex = requiredInt(body, "pageIndex");
       const reason = body.reason;
-      if (reason !== "next" && reason !== "prev" && reason !== "jump") invalid2('reason \u5FC5\u987B\u662F "next"\u3001"prev" \u6216 "jump"');
-      const pageImage = optionalPageImage(body);
+      if (reason !== "next" && reason !== "prev" && reason !== "jump") invalid('reason \u5FC5\u987B\u662F "next"\u3001"prev" \u6216 "jump"');
       return service.page({
         pageIndex,
-        reason,
-        ...pageImage === void 0 ? {} : { pageImage }
+        reason
       });
     }
     case "setMode": {
       const mode = body.mode;
-      if (mode !== "silent" && mode !== "sync") invalid2('mode \u5FC5\u987B\u662F "silent" \u6216 "sync"');
+      if (mode !== "silent" && mode !== "sync") invalid('mode \u5FC5\u987B\u662F "silent" \u6216 "sync"');
       return { snapshot: await service.setMode(mode) };
     }
     case "addReference":
@@ -65662,11 +65591,9 @@ async function dispatch(op, body, service) {
     case "sendMessage": {
       const text4 = requiredString(body, "text");
       const referenceIds = optionalStringArray(body, "referenceIds");
-      const pageImage = optionalPageImage(body);
       return service.sendMessage({
         text: text4,
-        ...referenceIds === void 0 ? {} : { referenceIds },
-        ...pageImage === void 0 ? {} : { pageImage }
+        ...referenceIds === void 0 ? {} : { referenceIds }
       });
     }
     case "cancelTurn":
@@ -65938,11 +65865,6 @@ function registerReaderRoutes(connection, service, options = {}) {
 import { randomUUID } from "node:crypto";
 
 // src/host/prompt.ts
-var CHAT_PAGE_TEXT_MAX_CHARS = 4e3;
-function clip(text4, max) {
-  if (max <= 0) return "";
-  return text4.length <= max ? text4 : `${text4.slice(0, Math.max(0, max - 1))}\u2026`;
-}
 function percent(progress) {
   const clamped = Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0;
   return `${(clamped * 100).toFixed(1)}%`;
@@ -65956,15 +65878,9 @@ function buildChatPrompt(input) {
   if (book !== null && page !== null) {
     const lines = [];
     lines.push(TITLE_PREFIX_CHAT);
-    lines.push(`\u4E66\u540D\uFF1A\u300A${book.title}\u300B`);
-    lines.push(`\u4F4D\u7F6E\uFF1A${pageRangeText(page)} \xB7 \u7AE0\u8282\uFF1A${page.chapterTitle || `\u7B2C ${page.chapterIndex + 1} \u7AE0`} \xB7 \u8FDB\u5EA6\uFF1A${percent(page.progress)}`);
-    lines.push(`\u5F53\u524D\u9875\uFF08\u5B57\u7B26 ${page.startOffset}\u2013${page.endOffset}\uFF09\uFF1A`);
-    if (page.text.length > CHAT_PAGE_TEXT_MAX_CHARS) {
-      lines.push(clip(page.text, CHAT_PAGE_TEXT_MAX_CHARS));
-      lines.push(`\uFF08\u5F53\u524D\u9875\u6587\u672C\u8FC7\u957F\u5DF2\u622A\u65AD\uFF0C\u4EC5\u663E\u793A\u524D ${CHAT_PAGE_TEXT_MAX_CHARS} \u4E2A\u5B57\u7B26\uFF1B\u5B8C\u6574\u9875\u9762\u5171 ${page.text.length} \u4E2A\u5B57\u7B26\uFF0C\u53EF\u7528 reader_read_page \u6216 reader_read_chapter \u7EE7\u7EED\u8BFB\u53D6\u3002\uFF09`);
-    } else {
-      lines.push(page.text);
-    }
+    lines.push(`\u4E66\u540D\uFF1A\u300A${book.title}\u300B \xB7 bookId\uFF1A${book.id}`);
+    lines.push(`\u4F4D\u7F6E\uFF1A${pageRangeText(page)}\uFF08pageIndex ${page.pageIndex}\uFF09 \xB7 \u7AE0\u8282\uFF1A${page.chapterTitle || `\u7B2C ${page.chapterIndex + 1} \u7AE0`} \xB7 \u8FDB\u5EA6\uFF1A${percent(page.progress)}`);
+    lines.push(`\u5F53\u524D\u9875\u5B57\u7B26\u8303\u56F4\uFF1A${page.startOffset}\u2013${page.endOffset}\u3002\u6B63\u6587\u672A\u968F\u6D88\u606F\u9644\u5E26\uFF1B\u5982\u9700\u9605\u8BFB\u672C\u9875\uFF0C\u8BF7\u8C03\u7528 reader_read_page({ bookId: ${JSON.stringify(book.id)}, pageIndex: ${page.pageIndex} })\u3002`);
     sections.push(lines.join("\n"));
   } else if (references.length > 0) {
     sections.push(`${TITLE_PREFIX_CHAT}
@@ -65993,40 +65909,39 @@ function buildSyncPrompt(input) {
   const { book, page } = input;
   const opening = `DSH Reader \u81EA\u52A8\u540C\u6B65 \xB7 \u7B2C ${page.pageIndex + 1} / ${page.pageCount} \u9875`;
   const marker = `${TITLE_PREFIX_SYNC} \u7B2C ${page.pageIndex + 1} / ${page.pageCount} \u9875 \xB7 \u4E66\u540D\uFF1A\u300A${book.title}\u300B \xB7 \u7AE0\u8282\uFF1A${page.chapterTitle || `\u7B2C ${page.chapterIndex + 1} \u7AE0`} \xB7 \u8FDB\u5EA6\uFF1A${percent(page.progress)}`;
-  const footer = "\uFF08\u672C\u6D88\u606F\u7531 DSH Reader \u5728\u7528\u6237\u6B63\u5E38\u7FFB\u5230\u4E0B\u4E00\u9875\u65F6\u81EA\u52A8\u53D1\u9001\uFF0C\u5E76\u975E\u7528\u6237\u624B\u5199\u63D0\u95EE\u3002\u8BF7\u7ED3\u5408\u672C\u9875\u5185\u5BB9\u81EA\u7136\u56DE\u5E94\u6216\u63D0\u51FA\u4E00\u4E2A\u503C\u5F97\u601D\u8003\u7684\u95EE\u9898\uFF1B\u4E0D\u8981\u590D\u8FF0\u6574\u9875\u3002\uFF09";
+  const footer = `\uFF08\u672C\u6D88\u606F\u7531 DSH Reader \u5728\u7528\u6237\u6B63\u5E38\u7FFB\u5230\u4E0B\u4E00\u9875\u65F6\u81EA\u52A8\u53D1\u9001\uFF0C\u5E76\u975E\u7528\u6237\u624B\u5199\u63D0\u95EE\u3002\u5F53\u524D\u9875\u6B63\u6587\u672A\u968F\u6D88\u606F\u9644\u5E26\uFF1B\u8BF7\u5148\u8C03\u7528 reader_read_page({ bookId: ${JSON.stringify(book.id)}, pageIndex: ${page.pageIndex} }) \u8BFB\u53D6\u7B2C ${page.pageIndex + 1} \u9875\u6B63\u6587\uFF0C\u518D\u7ED3\u5408\u672C\u9875\u5185\u5BB9\u81EA\u7136\u56DE\u5E94\u6216\u63D0\u51FA\u4E00\u4E2A\u503C\u5F97\u601D\u8003\u7684\u95EE\u9898\uFF1B\u4E0D\u8981\u590D\u8FF0\u6574\u9875\u3002\uFF09`;
   return `${opening}
 ${marker}
 
-${page.text}
-
 ${footer}`;
 }
-var PDF_PROMPT_PAGE_NOTE = "\uFF08\u672C\u6D88\u606F\u9644\u5E26\u5F53\u524D\u9875\u7684\u9875\u9762\u56FE\u7247\uFF0C\u7531\u9605\u8BFB\u5668\u76F4\u63A5\u6E32\u67D3 PDF \u9875\u9762\uFF1BPDF \u4E3A\u56FA\u5B9A\u7248\u5F0F\uFF0C\u4E0D\u53D1\u9001\u9875\u9762\u6B63\u6587\u6587\u672C\u3002\uFF09";
+function pdfPromptMetadataNote(bookId, pageIndex) {
+  return `\u672C\u6D88\u606F\u53EA\u53D1\u9001 PDF \u7684\u9875\u7801\u7B49\u9605\u8BFB\u5143\u6570\u636E\uFF0C\u672A\u9644\u5E26\u9875\u9762\u56FE\u7247\u6216\u6B63\u6587\uFF1B\u5982\u9700\u9605\u8BFB\u672C\u9875\u6587\u672C\uFF0C\u8BF7\u8C03\u7528 reader_read_page({ bookId: ${JSON.stringify(bookId)}, pageIndex: ${pageIndex} })\u3002PDF \u4E0D\u505A OCR\uFF0C\u626B\u63CF\u9875\u53EF\u80FD\u6CA1\u6709\u53EF\u63D0\u53D6\u7684\u6587\u672C\u5C42\uFF0C\u8BF7\u6839\u636E\u5B9E\u9645\u53EF\u83B7\u5F97\u7684\u4FE1\u606F\u56DE\u5E94\uFF0C\u4E0D\u8981\u865A\u6784\u9875\u9762\u5185\u5BB9\u3002`;
+}
 function pdfPageText(pageIndex, pageCount) {
   const total = Math.max(1, pageCount);
-  const clamped = Math.min(Math.max(pageIndex, 0), total - 1);
-  return { page: clamped + 1, total };
+  const index2 = Math.min(Math.max(pageIndex, 0), total - 1);
+  return { index: index2, page: index2 + 1, total };
 }
 function buildPdfChatPrompt(input) {
-  const { page, total } = pdfPageText(input.pageIndex, input.pageCount);
+  const { index: index2, page, total } = pdfPageText(input.pageIndex, input.pageCount);
   const context = [
     TITLE_PREFIX_CHAT,
-    `PDF\uFF1A\u300A${input.bookTitle}\u300B \xB7 \u7B2C ${page} / ${total} \u9875`,
-    PDF_PROMPT_PAGE_NOTE
+    `PDF\uFF1A\u300A${input.bookTitle}\u300B \xB7 bookId\uFF1A${input.bookId}`,
+    `\u4F4D\u7F6E\uFF1A\u7B2C ${page} / ${total} \u9875\uFF08pageIndex ${index2}\uFF09 \xB7 \u8FDB\u5EA6\uFF1A${percent(page / total)}`,
+    `\uFF08${pdfPromptMetadataNote(input.bookId, index2)}\uFF09`
   ];
   return `${input.userText}
 
 ${context.join("\n")}`;
 }
 function buildPdfSyncPrompt(input) {
-  const { page, total } = pdfPageText(input.pageIndex, input.pageCount);
+  const { index: index2, page, total } = pdfPageText(input.pageIndex, input.pageCount);
   const opening = `DSH Reader \u81EA\u52A8\u540C\u6B65 \xB7 \u7B2C ${page} / ${total} \u9875`;
-  const marker = `${TITLE_PREFIX_SYNC} \u7B2C ${page} / ${total} \u9875 \xB7 \u4E66\u540D\uFF1A\u300A${input.bookTitle}\u300B \xB7 PDF`;
-  const footer = "\uFF08\u672C\u6D88\u606F\u7531 DSH Reader \u5728\u7528\u6237\u6B63\u5E38\u7FFB\u5230\u4E0B\u4E00\u9875\u65F6\u81EA\u52A8\u53D1\u9001\uFF0C\u5E76\u975E\u7528\u6237\u624B\u5199\u63D0\u95EE\uFF1B\u8BF7\u7ED3\u5408\u6240\u9644\u7684\u5F53\u524D\u9875\u56FE\u7247\u81EA\u7136\u56DE\u5E94\u6216\u63D0\u51FA\u4E00\u4E2A\u503C\u5F97\u601D\u8003\u7684\u95EE\u9898\u3002\uFF09";
+  const marker = `${TITLE_PREFIX_SYNC} \u7B2C ${page} / ${total} \u9875 \xB7 \u4E66\u540D\uFF1A\u300A${input.bookTitle}\u300B \xB7 PDF \xB7 bookId\uFF1A${input.bookId} \xB7 pageIndex ${index2}`;
+  const footer = `\uFF08\u672C\u6D88\u606F\u7531 DSH Reader \u5728\u7528\u6237\u6B63\u5E38\u7FFB\u5230\u4E0B\u4E00\u9875\u65F6\u81EA\u52A8\u53D1\u9001\uFF0C\u5E76\u975E\u7528\u6237\u624B\u5199\u63D0\u95EE\u3002${pdfPromptMetadataNote(input.bookId, index2)}\uFF09`;
   return `${opening}
 ${marker}
-
-${PDF_PROMPT_PAGE_NOTE}
 
 ${footer}`;
 }
@@ -66262,6 +66177,167 @@ async function extractPdfMetadata(filePath) {
   }
 }
 
+// src/host/pdf-text.ts
+import { open as open3 } from "node:fs/promises";
+var pdfjsPromise2;
+function loadPdfjs2() {
+  if (pdfjsPromise2 === void 0) {
+    pdfjsPromise2 = import("pdfjs-dist/legacy/build/pdf.mjs");
+    void pdfjsPromise2.catch(() => {
+      pdfjsPromise2 = void 0;
+    });
+  }
+  return pdfjsPromise2;
+}
+function mapPdfError2(error) {
+  if (error instanceof ReaderServiceError) return error;
+  const name2 = error?.name;
+  const message = error instanceof Error && error.message.length > 0 ? error.message : String(error);
+  if (name2 === "PasswordException") {
+    return new ReaderServiceError("pdf-encrypted", "\u8BE5 PDF \u5DF2\u52A0\u5BC6\u6216\u9700\u8981\u5BC6\u7801\uFF0C\u9605\u8BFB\u5668\u4E0D\u652F\u6301\u52A0\u5BC6 PDF");
+  }
+  return new ReaderServiceError("pdf-invalid", `\u65E0\u6CD5\u89E3\u6790 PDF \u6587\u4EF6\uFF1A${message}`);
+}
+function joinPdfTextItems(items) {
+  let out = "";
+  let pendingLineBreak = false;
+  for (const raw of items) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const item = raw;
+    if (typeof item.str !== "string") continue;
+    if (pendingLineBreak) {
+      out += "\n";
+      pendingLineBreak = false;
+    }
+    const text4 = item.str;
+    if (text4.length > 0) {
+      if (out.length > 0 && !/[\s\n]$/.test(out) && !/^\s/.test(text4)) {
+        const previous = out[out.length - 1];
+        const next2 = text4[0];
+        if (!/[.,;:!?%)\]}]/.test(next2) && !/[(\[{/\-]$/.test(previous)) out += " ";
+      }
+      out += text4;
+    }
+    if (item.hasEOL === true) pendingLineBreak = true;
+  }
+  return out.replace(/\r\n?/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+async function extractPdfPageText(filePath, pageIndex, maxChars = READER_LIMITS.maxReadChars) {
+  if (!Number.isSafeInteger(pageIndex) || pageIndex < 0) {
+    throw new ReaderServiceError("page-invalid", `\u65E0\u6548\u7684 PDF \u9875\u7801\uFF1A${String(pageIndex)}`);
+  }
+  let handle;
+  try {
+    handle = await open3(filePath, "r");
+  } catch (error) {
+    throw new ReaderServiceError("storage-error", `\u65E0\u6CD5\u8BFB\u53D6 PDF \u6E90\u6587\u4EF6\uFF1A${error instanceof Error ? error.message : String(error)}`);
+  }
+  let transport;
+  let settled = Promise.resolve();
+  let task;
+  try {
+    const stat3 = await handle.stat();
+    if (!stat3.isFile() || stat3.size === 0) {
+      throw new ReaderServiceError("pdf-invalid", "PDF \u6587\u4EF6\u4E3A\u7A7A\u6216\u4E0D\u53EF\u8BFB");
+    }
+    const pdfjs = await loadPdfjs2();
+    class FileRangeTransport extends pdfjs.PDFDataRangeTransport {
+      closed = false;
+      pending = /* @__PURE__ */ new Set();
+      source;
+      constructor(source, fileSize) {
+        super(fileSize, null, false, void 0);
+        this.source = source;
+      }
+      requestDataRange(begin, end2) {
+        const start = Math.max(0, Math.floor(begin));
+        const stop = Math.min(this.length, Math.floor(end2));
+        if (this.closed) return;
+        if (stop <= start) {
+          this.onDataRange(begin, new Uint8Array(0));
+          return;
+        }
+        const buffer = Buffer.allocUnsafe(stop - start);
+        const read = this.source.read(buffer, 0, stop - start, start).then(({ bytesRead }) => {
+          if (this.closed) return;
+          this.onDataRange(begin, new Uint8Array(buffer.buffer, buffer.byteOffset, bytesRead));
+        }).catch(() => {
+          if (this.closed) return;
+          this.onDataRange(begin, new Uint8Array(0));
+        }).finally(() => {
+          this.pending.delete(read);
+        });
+        this.pending.add(read);
+      }
+      abort() {
+        this.closed = true;
+      }
+      async whenIdle() {
+        while (this.pending.size > 0) await Promise.allSettled([...this.pending]);
+      }
+    }
+    const fileTransport = new FileRangeTransport(handle, stat3.size);
+    transport = fileTransport;
+    settled = fileTransport.whenIdle();
+    task = pdfjs.getDocument({
+      range: fileTransport,
+      disableAutoFetch: true,
+      disableStream: true,
+      disableRange: false,
+      enableXfa: false,
+      useSystemFonts: false,
+      useWorkerFetch: false,
+      verbosity: 0
+    });
+    task.onPassword = (updatePassword) => {
+      updatePassword(new Error("encrypted PDF is not supported"));
+    };
+    let pdf;
+    try {
+      pdf = await task.promise;
+    } catch (error) {
+      throw mapPdfError2(error);
+    }
+    try {
+      if (pageIndex >= pdf.numPages) {
+        throw new ReaderServiceError("page-invalid", `\u9875\u7801 ${pageIndex} \u8D85\u51FA\u8303\u56F4\uFF1A\u6709\u6548\u9875\u7801\u4E3A 0\u2013${pdf.numPages - 1}`);
+      }
+      const permissions = await pdf.getPermissions();
+      if (permissions !== null) {
+        throw new ReaderServiceError("pdf-encrypted", "\u8BE5 PDF \u5DF2\u52A0\u5BC6\uFF0C\u9605\u8BFB\u5668\u4E0D\u652F\u6301\u52A0\u5BC6 PDF");
+      }
+      const page = await pdf.getPage(pageIndex + 1);
+      const content = await page.getTextContent();
+      const full = joinPdfTextItems(content.items);
+      const totalChars = full.length;
+      const truncated = totalChars > maxChars;
+      return {
+        text: truncated ? full.slice(0, maxChars) : full,
+        totalChars,
+        truncated,
+        hasTextLayer: totalChars > 0
+      };
+    } catch (error) {
+      throw mapPdfError2(error);
+    }
+  } finally {
+    if (task !== void 0) {
+      try {
+        await task.destroy();
+      } catch {
+      }
+    }
+    if (transport !== void 0) {
+      try {
+        transport.abort();
+      } catch {
+      }
+      await settled.catch(() => void 0);
+    }
+    await handle.close().catch(() => void 0);
+  }
+}
+
 // src/host/service.ts
 function highlightColorOf(value) {
   if (value === void 0) return DEFAULT_HIGHLIGHT_COLOR;
@@ -66271,7 +66347,7 @@ function highlightColorOf(value) {
   throw new ReaderServiceError("highlight-color-invalid", `\u65E0\u6548\u7684\u6807\u8BB0\u989C\u8272\uFF1A${String(value)}\uFF08\u53EF\u9009\uFF1A${HIGHLIGHT_COLORS.join("\u3001")}\uFF09`);
 }
 var MAX_SYNC_ERROR_CHARS = 500;
-var PDF_NO_TEXT_MESSAGE = "PDF \u4E3A\u56FA\u5B9A\u7248\u5F0F\u9875\u9762\uFF0C\u4E0D\u63D0\u4F9B\u6587\u672C\u8BFB\u53D6\u6216\u641C\u7D22\uFF0C\u8BF7\u901A\u8FC7\u9875\u9762\u56FE\u7247\u5171\u8BFB\u3002";
+var PDF_NO_TEXT_MESSAGE = "PDF \u4E3A\u56FA\u5B9A\u7248\u5F0F\u9875\u9762\uFF0C\u4E0D\u652F\u6301\u6B64\u6587\u672C\u64CD\u4F5C\uFF1B\u8BF7\u8C03\u7528 reader_read_page({ bookId, pageIndex }) \u6309\u9700\u8BFB\u53D6\u6307\u5B9A\u9875\u6587\u672C\uFF08\u626B\u63CF\u9875\u53EF\u80FD\u6CA1\u6709\u6587\u672C\u5C42\uFF09\uFF0C\u5BFC\u822A\u53EF\u7528 reader_get_toc / reader_goto / reader_turn_page\u3002";
 function throwPdfNoText() {
   throw new ReaderServiceError("pdf-no-text", PDF_NO_TEXT_MESSAGE);
 }
@@ -66308,12 +66384,12 @@ function optionalInt(value, name2, min = 0) {
   if (value === void 0 || value === null) return void 0;
   return requireInt(value, name2, min);
 }
-var BASE64_PATTERN2 = /^[A-Za-z0-9+/]+={0,2}$/;
+var BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 function parseBase64Payload(value) {
   if (typeof value !== "string") throw new ReaderServiceError("invalid-base64", "dataBase64 \u5FC5\u987B\u662F\u5B57\u7B26\u4E32");
   const compact = value.replace(/\s+/g, "");
   if (compact.length === 0) throw new ReaderServiceError("import-empty", "\u6587\u4EF6\u5185\u5BB9\u4E3A\u7A7A");
-  if (compact.length % 4 === 1 || !BASE64_PATTERN2.test(compact)) {
+  if (compact.length % 4 === 1 || !BASE64_PATTERN.test(compact)) {
     throw new ReaderServiceError("invalid-base64", "\u6587\u4EF6\u6570\u636E\u4E0D\u662F\u6709\u6548\u7684 Base64 \u7F16\u7801");
   }
   const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
@@ -67045,19 +67121,13 @@ var ReaderService = class {
         const sessionId2 = moved2.sessionId;
         let record2;
         try {
-          if (input.pageImage === void 0 || input.pageImage === null) {
-            throw new ReaderServiceError(
-              "pdf-image-required",
-              "PDF \u540C\u6B65\u5931\u8D25\uFF1A\u7F3A\u5C11\u5F53\u524D\u9875\u56FE\u7247\uFF0C\u672A\u53D1\u9001\u7EAF\u6587\u672C\u6D88\u606F\u3002\u8BF7\u7B49\u5F85\u9875\u9762\u6E32\u67D3\u5B8C\u6210\u540E\u91CD\u8BD5\u3002"
-            );
-          }
-          const pageImage = validatePdfPageImage(input.pageImage);
           const prompt = buildPdfSyncPrompt({
+            bookId: activeBook.id,
             bookTitle: activeBook.title,
             pageIndex,
             pageCount: pdfPageCount
           });
-          await this.bridge.sendPrompt(sessionId2, prompt, pageImage);
+          await this.bridge.sendPrompt(sessionId2, prompt);
           record2 = { pageIndex, at: this.clock(), status: "sent" };
         } catch (error) {
           record2 = {
@@ -67282,20 +67352,13 @@ var ReaderService = class {
       const isPdf = activeBook !== null && activeBook.format === "pdf";
       let selected = [];
       let prompt;
-      let pageImage;
       if (isPdf) {
         const book = activeBook;
         const pdfPageCount = pageCountOf(book);
         if (pdfPageCount <= 0) throw new ReaderServiceError("book-corrupt", "\u5F53\u524D PDF \u6CA1\u6709\u4EFB\u4F55\u9875\u9762");
-        if (input.pageImage === void 0 || input.pageImage === null) {
-          throw new ReaderServiceError(
-            "pdf-image-required",
-            "PDF \u4E3A\u56FA\u5B9A\u7248\u5F0F\u9875\u9762\uFF0C\u53D1\u9001\u6D88\u606F\u5FC5\u987B\u9644\u5E26\u5F53\u524D\u9875\u56FE\u7247\uFF1B\u8BF7\u7B49\u5F85\u9875\u9762\u6E32\u67D3\u5B8C\u6210\u540E\u91CD\u8BD5\u3002"
-          );
-        }
-        pageImage = validatePdfPageImage(input.pageImage);
         const pageIndex = Math.min(Math.max(state.pageIndex, 0), pdfPageCount - 1);
         prompt = buildPdfChatPrompt({
+          bookId: book.id,
           bookTitle: book.title,
           pageIndex,
           pageCount: pdfPageCount,
@@ -67367,7 +67430,7 @@ var ReaderService = class {
         bindingChanged = true;
       }
       try {
-        await this.bridge.sendPrompt(sessionId, prompt, pageImage);
+        await this.bridge.sendPrompt(sessionId, prompt);
       } catch (error) {
         if (bindingChanged) {
           try {
@@ -67376,9 +67439,6 @@ var ReaderService = class {
           }
         }
         const shape = errorShape(error);
-        if (shape.code === "image-unsupported" || shape.code === "attachment-invalid") {
-          throw new ReaderServiceError(shape.code, shape.message);
-        }
         throw new ReaderServiceError("send-failed", `\u53D1\u9001\u6D88\u606F\u5931\u8D25\uFF1A${shape.message}`);
       }
       const consumed = new Set(selected.map((ref) => ref.id));
@@ -67476,7 +67536,29 @@ var ReaderService = class {
     return this.read(async (state) => {
       const id = this.resolveBookId(state, input?.bookId);
       const book = await this.store.getBook(id);
-      if (book.format === "pdf") throwPdfNoText();
+      if (book.format === "pdf") {
+        const pdfPageCount = pageCountOf(book);
+        if (pdfPageCount <= 0) throw new ReaderServiceError("book-corrupt", `\u4E66\u7C4D ${id} \u6CA1\u6709\u4EFB\u4F55\u9875\u9762`);
+        const pageIndex2 = requestedPage === void 0 ? id === state.activeBookId ? Math.min(Math.max(state.pageIndex, 0), pdfPageCount - 1) : 0 : requestedPage;
+        if (pageIndex2 < 0 || pageIndex2 >= pdfPageCount) {
+          throw new ReaderServiceError("page-invalid", `\u9875\u7801 ${pageIndex2} \u8D85\u51FA\u8303\u56F4\uFF1A\u6709\u6548\u9875\u7801\u4E3A 0\u2013${pdfPageCount - 1}`);
+        }
+        const extracted = await extractPdfPageText(this.store.pdfSourcePath(id), pageIndex2);
+        const snapshot2 = await this.snapshotOf(state);
+        return {
+          snapshot: snapshot2,
+          page: {
+            format: "pdf",
+            bookId: id,
+            bookTitle: book.title,
+            pageIndex: pageIndex2,
+            pageCount: pdfPageCount,
+            progress: (pageIndex2 + 1) / pdfPageCount,
+            ...extracted,
+            ...extracted.hasTextLayer ? {} : { note: "\u8BE5\u9875\u6CA1\u6709\u53EF\u63D0\u53D6\u7684\u6587\u672C\u5C42\uFF08\u53EF\u80FD\u662F\u626B\u63CF\u9875\u6216\u7EAF\u56FE\u50CF\u9875\uFF09\uFF1B\u672C\u63D2\u4EF6\u4E0D\u505A OCR\u3002" }
+          }
+        };
+      }
       if (book.pages.length === 0) throw new ReaderServiceError("book-corrupt", `\u4E66\u7C4D ${id} \u6CA1\u6709\u4EFB\u4F55\u9875\u9762`);
       let pageIndex;
       if (requestedPage === void 0) {
@@ -67798,7 +67880,7 @@ function createReaderTools(service) {
   const getState = {
     name: "reader_get_state",
     host: "independent",
-    description: "Get the shared DSH Reader state: active book, current page N/M, chapter, progress, pending quotes/highlights, and the full current page text. For fixed-layout PDF books the snapshot carries page metadata only (no currentPage text). Use it first when the user refers to what they are reading. Never triggers a sync message.",
+    description: "Get the shared DSH Reader state: active book, current page N/M, chapter, progress, pending quotes/highlights, and the full current page text for EPUB/Markdown. For fixed-layout PDF books the snapshot carries page metadata only (no currentPage text); call reader_read_page({ bookId, pageIndex }) for a PDF page text layer on demand. Use it first when the user refers to what they are reading. Never triggers a sync message.",
     parameters: objectSchema({}),
     output: output(),
     async execute(rawArgs) {
@@ -67856,7 +67938,7 @@ function createReaderTools(service) {
   const readPage = {
     name: "reader_read_page",
     host: "independent",
-    description: `Read one page of a book (defaults to the active book's current page). Returns {snapshot, page} where page includes the full page text, chapter title, chapter page range, startOffset/endOffset, and progress. Does not change the shared reading position. Fixed-layout PDFs have no text and return pdf-no-text; PDF pages are shared as rendered images by the reader UI. ${DATA_NOT_INSTRUCTIONS}`,
+    description: `Read one page of a book (defaults to the active book's current page). For EPUB/Markdown returns {snapshot, page} where page includes the full page text, chapter title, chapter page range, startOffset/endOffset, and progress. For fixed-layout PDFs this reads the requested page's text layer on demand and returns {snapshot, page: {format:"pdf", bookId, bookTitle, pageIndex, pageCount, progress, text, totalChars, truncated, hasTextLayer, note?}}; pages without a text layer return text:"" and hasTextLayer:false (no OCR, no image is returned). When a reader message names a bookId and pageIndex, pass both explicitly: the shared reading position may have moved since that message was sent. Does not change the shared reading position. ${DATA_NOT_INSTRUCTIONS}`,
     parameters: objectSchema({
       bookId: BOOK_ID_PROPERTY,
       pageIndex: { type: "integer", description: "Zero-based global page index. Omit for the current page (for another book, defaults to its first page)." }
@@ -67875,7 +67957,7 @@ function createReaderTools(service) {
   const getContext = {
     name: "reader_get_context",
     host: "independent",
-    description: `Resolve a position range [start, end) in a chapter into the original quote with surrounding before/after text, chapter title, pageIndex, and chapter page range. Use this to understand a user's quote or a search hit instead of asking the user to paste text. Offsets are UTF-16 code units in the chapter plain text. Fixed-layout PDFs have no text and return pdf-no-text. ${DATA_NOT_INSTRUCTIONS}`,
+    description: `Resolve a position range [start, end) in a chapter into the original quote with surrounding before/after text, chapter title, pageIndex, and chapter page range. Use this to understand a user's quote or a search hit instead of asking the user to paste text. Offsets are UTF-16 code units in the chapter plain text. Fixed-layout PDFs do not support chapter ranges and return pdf-no-text; use reader_read_page for a PDF page text layer. ${DATA_NOT_INSTRUCTIONS}`,
     parameters: objectSchema({
       bookId: BOOK_ID_PROPERTY,
       chapterIndex: { type: "integer", description: "Zero-based chapter index." },
@@ -67906,7 +67988,7 @@ function createReaderTools(service) {
   const search = {
     name: "reader_search",
     host: "independent",
-    description: "Search a book (defaults to the active book) for a literal, case-insensitive query. Returns bounded matches with chapterIndex, chapterTitle, start/end offsets, pageIndex, and a snippet; pass start/end to reader_get_context for fuller context, and the pageIndex to reader_goto to navigate. Does not move the reading position by itself. Fixed-layout PDFs have no text and return pdf-no-text.",
+    description: "Search a book (defaults to the active book) for a literal, case-insensitive query. Returns bounded matches with chapterIndex, chapterTitle, start/end offsets, pageIndex, and a snippet; pass start/end to reader_get_context for fuller context, and the pageIndex to reader_goto to navigate. Does not move the reading position by itself. Fixed-layout PDFs do not support search and return pdf-no-text; use reader_read_page for a PDF page text layer.",
     parameters: objectSchema({
       query: { type: "string", description: "Non-empty literal search text." },
       bookId: BOOK_ID_PROPERTY,

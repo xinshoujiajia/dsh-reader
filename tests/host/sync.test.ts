@@ -22,6 +22,7 @@ test('sync + next + bound session sends exactly one real prompt with the sync he
   const t = await setup('sync', true)
   try {
     const page = await t.service.readPage({ pageIndex: 1 })
+    assert.ok('chapterTitle' in page.page, 'the fixture is an EPUB/Markdown text page')
     const before = await t.service.getSnapshot()
     assert.equal(t.bridge.promptCalls.length, 0)
     const at = 1_800_000_123_456
@@ -44,7 +45,9 @@ test('sync + next + bound session sends exactly one real prompt with the sync he
     assert.ok(header.includes(`《${page.snapshot.books[0]!.title}》`), header)
     assert.ok(header.includes(`章节：${page.page.chapterTitle}`), header)
     assert.ok(header.includes('进度：'), header)
-    assert.ok(call.text.includes(page.page.text), 'sync prompt must carry the current page text')
+    assert.ok(!call.text.includes(page.page.text), 'sync prompt must not carry the current page text')
+    assert.ok(call.text.includes('当前页正文未随消息附带'))
+    assert.ok(call.text.includes(`reader_read_page({ bookId: "${page.page.bookId}", pageIndex: 1 })`))
     assert.ok(call.text.includes('自动发送'), 'sync prompt explains it is an automatic page sync')
     assert.ok(call.text.includes('不要复述整页'))
     assert.ok(call.text.includes('提出'), 'sync prompt asks the agent to respond or ask a question')
@@ -80,6 +83,28 @@ test('sync matrix: silent+next never sends', async () => {
     await t.service.setMode('silent')
     await t.service.page({ pageIndex: 2, reason: 'next' })
     assert.equal(t.bridge.promptCalls.length, 0)
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('a synchronized page stays readable by its explicit bookId/pageIndex after the reader has moved on', async () => {
+  const t = await setup('sync', true)
+  try {
+    const synced = await t.service.readPage({ pageIndex: 1 })
+    await t.service.page({ pageIndex: 1, reason: 'next' })
+    const call = t.bridge.promptCalls[0]!
+    assert.ok(call.text.includes(`reader_read_page({ bookId: "${synced.page.bookId}", pageIndex: 1 })`))
+
+    // The user turns further while the agent has not read the synced page yet.
+    await t.service.goto({ pageIndex: 4 })
+    const live = await t.service.readPage()
+    assert.equal(live.page.pageIndex, 4)
+
+    // The exact call advertised in the sync prompt still resolves to the page that triggered it.
+    const supplied = await t.service.readPage({ bookId: synced.page.bookId, pageIndex: 1 })
+    assert.equal(supplied.page.pageIndex, 1)
+    assert.equal(supplied.page.text, synced.page.text)
   } finally {
     await t.cleanup()
   }

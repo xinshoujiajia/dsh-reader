@@ -17,15 +17,15 @@ import {
   type SessionControllerLike,
 } from '../../src/host/session-bridge.ts'
 import { buildPdfChatPrompt, buildPdfSyncPrompt } from '../../src/host/prompt.ts'
-import { validatePdfPageImage } from '../../src/host/pdf-image.ts'
 import { handleRpcRequest } from '../../src/host/routes.ts'
 import { createTestService, markdownFixture, toBase64 } from './helpers.ts'
 import { makePdfBytes, type PdfOutlineFixture } from './pdf-helpers.ts'
 
-const PAGE_IMAGE_BASE64 = Buffer.from('fake-jpeg-page-bytes').toString('base64')
+const LEGACY_IMAGE_BASE64 = Buffer.from('legacy-jpeg-page-bytes').toString('base64')
 
-function pageImage(overrides: Partial<PdfPageImage> = {}): PdfPageImage {
-  return { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, name: 'page.jpg', ...overrides }
+/** A legacy client payload; current reader flows never construct one and the Host ignores it. */
+function legacyPageImage(overrides: Partial<PdfPageImage> = {}): PdfPageImage {
+  return { mediaType: 'image/jpeg', data: LEGACY_IMAGE_BASE64, name: 'page.jpg', ...overrides }
 }
 
 const OUTLINE: PdfOutlineFixture[] = [
@@ -34,11 +34,16 @@ const OUTLINE: PdfOutlineFixture[] = [
   { title: 'External', url: 'https://example.com/never-follow' },
 ]
 
-async function pdfSetup(options: { pages?: number; title?: string } = {}) {
+async function pdfSetup(options: { pages?: number; title?: string; texts?: string[] } = {}) {
   const t = await createTestService()
   const imported = await t.service.importPdf({
     filename: 'paper.pdf',
-    body: makePdfBytes({ pages: options.pages ?? 4, title: options.title ?? 'Layout Paper', outline: OUTLINE }),
+    body: makePdfBytes({
+      pages: options.pages ?? 4,
+      title: options.title ?? 'Layout Paper',
+      outline: OUTLINE,
+      ...(options.texts === undefined ? {} : { texts: options.texts }),
+    }),
   })
   return { ...t, bookId: imported.book.id, book: imported.book }
 }
@@ -52,70 +57,43 @@ async function rpc(service: any, payload: Record<string, unknown>): Promise<{ st
   return { status: response.status, body: await response.json() }
 }
 
-test('PDF prompt builders keep the user question first / sync header intact and never carry page text', () => {
-  const chat = buildPdfChatPrompt({ bookTitle: '固定版式论文', pageIndex: 2, pageCount: 5, userText: '这张图说明了什么？' })
-  assert.ok(chat.startsWith(`这张图说明了什么？\n\n${TITLE_PREFIX_CHAT}`))
-  assert.ok(chat.includes('PDF：《固定版式论文》 · 第 3 / 5 页'))
-  assert.ok(chat.includes('页面图片'))
+test('PDF prompt builders send page metadata only and keep the user question first / sync header intact', () => {
+  const chat = buildPdfChatPrompt({
+    bookId: 'pdf-book-1',
+    bookTitle: '固定版式论文',
+    pageIndex: 2,
+    pageCount: 5,
+    userText: '这一页讲了什么？',
+  })
+  assert.ok(chat.startsWith(`这一页讲了什么？\n\n${TITLE_PREFIX_CHAT}`))
+  assert.ok(chat.includes('PDF：《固定版式论文》 · bookId：pdf-book-1'))
+  assert.ok(chat.includes('位置：第 3 / 5 页（pageIndex 2） · 进度：60.0%'))
+  assert.ok(chat.includes('只发送 PDF 的页码等阅读元数据'))
+  assert.ok(chat.includes('未附带页面图片或正文'))
+  assert.ok(chat.includes('reader_read_page({ bookId: "pdf-book-1", pageIndex: 2 })'), 'the message points at the on-demand page reader')
+  assert.ok(chat.includes('PDF 不做 OCR'))
+  assert.ok(!chat.includes('本消息附带'))
   assert.ok(!chat.includes('【用户】'))
-  assert.equal(chat.split('这张图说明了什么？').length - 1, 1)
+  assert.equal(chat.split('这一页讲了什么？').length - 1, 1)
 
-  const sync = buildPdfSyncPrompt({ bookTitle: '固定版式论文', pageIndex: 2, pageCount: 5 })
+  const sync = buildPdfSyncPrompt({ bookId: 'pdf-book-1', bookTitle: '固定版式论文', pageIndex: 2, pageCount: 5 })
   const lines = sync.split('\n')
   assert.equal(lines[0], 'DSH Reader 自动同步 · 第 3 / 5 页')
   assert.ok(lines[0]!.startsWith('DSH Reader 自动同步'))
   assert.ok(!lines[0]!.includes(TITLE_PREFIX_SYNC))
-  assert.equal(lines[1], `${TITLE_PREFIX_SYNC} 第 3 / 5 页 · 书名：《固定版式论文》 · PDF`)
+  assert.equal(lines[1], `${TITLE_PREFIX_SYNC} 第 3 / 5 页 · 书名：《固定版式论文》 · PDF · bookId：pdf-book-1 · pageIndex 2`)
   assert.equal(lines[2], '')
-  assert.ok(sync.includes('页面图片'))
+  assert.ok(sync.includes('自动发送'))
+  assert.ok(sync.includes('只发送 PDF 的页码等阅读元数据'))
+  assert.ok(sync.includes('未附带页面图片或正文'))
+  assert.ok(sync.includes('reader_read_page({ bookId: "pdf-book-1", pageIndex: 2 })'))
+  assert.ok(!sync.includes('所附的当前页图片'))
   assert.ok(!sync.includes('章节：'))
   assert.ok(!sync.includes('原文：'))
   assert.ok(!sync.includes('当前页（字符'))
 })
 
-test('validatePdfPageImage accepts only bounded JPEG/PNG base64 with optional safe metadata', () => {
-  assert.deepEqual(validatePdfPageImage({ mediaType: 'image/png', data: ` ${PAGE_IMAGE_BASE64} `, name: ' page 1.png ', width: 1200, height: 1600 }), {
-    mediaType: 'image/png',
-    data: PAGE_IMAGE_BASE64,
-    name: 'page 1.png',
-    width: 1200,
-    height: 1600,
-  })
-  assert.deepEqual(validatePdfPageImage({ mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64 }), {
-    mediaType: 'image/jpeg',
-    data: PAGE_IMAGE_BASE64,
-  })
-  const invalid: unknown[] = [
-    null,
-    'image',
-    [],
-    {},
-    { mediaType: 'image/webp', data: PAGE_IMAGE_BASE64 },
-    { mediaType: 'image/gif', data: PAGE_IMAGE_BASE64 },
-    { mediaType: 'image/jpeg', data: '' },
-    { mediaType: 'image/jpeg', data: 'not base64!' },
-    { mediaType: 'image/jpeg', data: 'abc' },
-    { mediaType: 'image/png', data: 42 },
-    { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, name: '../page.jpg' },
-    { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, name: 'dir/page.jpg' },
-    { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, name: 'C:page.jpg' },
-    { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, name: '..' },
-    { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, name: '' },
-    { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, name: 'x'.repeat(121) },
-    { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, name: 7 },
-    { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, width: 0 },
-    { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, height: 1.5 },
-    { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, width: '100' },
-  ]
-  for (const value of invalid) {
-    assert.throws(() => validatePdfPageImage(value), (error: any) => error.code === 'invalid-image' && /pageImage|页面图片/.test(error.message), JSON.stringify(value)?.slice(0, 80))
-  }
-  // Above the 16 MB decoded cap (and still within the RPC body limit).
-  const huge = 'A'.repeat(Math.ceil(16 * 1024 * 1024 / 3) * 4 + 8)
-  assert.throws(() => validatePdfPageImage({ mediaType: 'image/jpeg', data: huge }), (error: any) => error.code === 'invalid-image' && /页面图片过大/.test(error.message))
-})
-
-test('manual PDF sendMessage requires a page image, ignores pending quotes, and attaches the image as the second part', async () => {
+test('manual PDF sendMessage sends text metadata only, never attaches an image, and ignores pending text quotes', async () => {
   const t = await pdfSetup({ pages: 3 })
   try {
     // Leave a pending text quote from another book: a PDF question must neither attach nor consume it.
@@ -123,32 +101,23 @@ test('manual PDF sendMessage requires a page image, ignores pending quotes, and 
     const ref = (await t.service.addReference({ bookId: md.book.id, chapterIndex: 0, start: 3, end: 20 })).reference
     await t.service.openBook(t.bookId)
 
-    // Missing image: rejected before any session creation or prompt.
-    await assert.rejects(
-      () => t.service.sendMessage({ text: '解释这一页' }),
-      (error: any) => error.code === 'pdf-image-required' && /必须附带当前页图片/.test(error.message),
-    )
-    assert.equal(t.bridge.createCalls, 0)
-    assert.equal(t.bridge.promptCalls.length, 0)
-
-    // Malformed image: rejected with invalid-image before any session creation.
-    await assert.rejects(
-      () => t.service.sendMessage({ text: '解释这一页', pageImage: pageImage({ mediaType: 'image/gif' as any }) }),
-      (error: any) => error.code === 'invalid-image',
-    )
-    assert.equal(t.bridge.createCalls, 0)
-
-    // Unbound success auto-creates and binds a session and sends text + image.
-    const image = pageImage({ name: 'DSH Reader - Layout Paper - 第 1 页.jpg', width: 1414, height: 2000 })
-    const sent = await t.service.sendMessage({ text: '这一页的核心论点是什么？', referenceIds: [ref.id, 'ignored-id'], pageImage: image })
+    // A legacy client may still put pageImage on the wire; the service ignores it.
+    const legacy = {
+      text: '这一页的核心论点是什么？',
+      referenceIds: [ref.id, 'ignored-id'],
+      pageImage: legacyPageImage(),
+    } as any
+    const sent = await t.service.sendMessage(legacy)
     assert.equal(sent.sent, true)
     assert.equal(t.bridge.createCalls, 1)
     assert.equal(t.bridge.promptCalls.length, 1)
     const call = t.bridge.promptCalls[0]!
-    assert.deepEqual(call.image, image)
+    assert.equal(call.image, undefined, 'PDF questions never attach an image')
     assert.ok(call.text.startsWith(`这一页的核心论点是什么？\n\n${TITLE_PREFIX_CHAT}`))
-    assert.ok(call.text.includes(`PDF：《Layout Paper》 · 第 1 / 3 页`))
-    assert.ok(call.text.includes('页面图片'))
+    assert.ok(call.text.includes(`PDF：《Layout Paper》 · bookId：${t.bookId}`))
+    assert.ok(call.text.includes('位置：第 1 / 3 页（pageIndex 0）'))
+    assert.ok(call.text.includes('只发送 PDF 的页码等阅读元数据'))
+    assert.ok(call.text.includes('未附带页面图片或正文'))
     assert.ok(!call.text.includes(ref.quote), 'pending text quotes never leak into PDF prompts')
     assert.ok(!call.text.includes('[引用'))
     assert.ok(!call.text.includes('原文：'))
@@ -156,54 +125,48 @@ test('manual PDF sendMessage requires a page image, ignores pending quotes, and 
     assert.equal(sent.chat.sessionId, 'session-fake-0001')
     assert.equal(sent.chat.messages.at(-1)?.text, call.text)
 
-    // A second question in silent mode still carries the current page image.
+    // A second question in silent mode still carries only the current page metadata.
     await t.service.page({ pageIndex: 1, reason: 'jump' })
-    const second = await t.service.sendMessage({ text: '第二页的图表怎么看？', pageImage: image })
+    const second = await t.service.sendMessage({ text: '第二页的图表怎么看？' })
     assert.equal(second.sent, true)
     assert.equal(t.bridge.createCalls, 1, 'already bound: no second session')
     const secondCall = t.bridge.promptCalls[1]!
-    assert.ok(secondCall.text.includes('PDF：《Layout Paper》 · 第 2 / 3 页'))
-    assert.deepEqual(secondCall.image, image)
+    assert.ok(secondCall.text.includes('位置：第 2 / 3 页（pageIndex 1）'))
+    assert.equal(secondCall.image, undefined)
   } finally {
     await t.cleanup()
   }
 })
 
-test('PDF manual send maps model/image errors clearly, keeps the input unsent, and never sends a text-only prompt', async () => {
+test('manual PDF send failures keep the input unsent and map bridge failures to send-failed', async () => {
   const t = await pdfSetup()
   try {
-    t.bridge.addSession({ id: 'session-pdf-img', title: 'Image chat', updatedAt: 10 })
-    await t.service.bindSession('session-pdf-img')
+    t.bridge.addSession({ id: 'session-pdf-send', title: 'PDF chat', updatedAt: 10 })
+    await t.service.bindSession('session-pdf-send')
     const before = await t.service.getSnapshot()
 
-    // The bridge's mapped error (what DshSessionBridge throws for MODEL_DOES_NOT_SUPPORT_IMAGES).
-    t.bridge.failNextPrompt = new SessionPromptError('image-unsupported', IMAGE_UNSUPPORTED_MESSAGE)
+    t.bridge.failNextPrompt = new Error('connection reset')
     await assert.rejects(
-      () => t.service.sendMessage({ text: '请描述这一页', pageImage: pageImage() }),
-      (error: any) => error.code === 'image-unsupported' && error.message === IMAGE_UNSUPPORTED_MESSAGE,
+      () => t.service.sendMessage({ text: '请解释这一页' }),
+      (error: any) => error.code === 'send-failed' && /connection reset/.test(error.message),
     )
     assert.equal(t.bridge.promptCalls.length, 1)
-    assert.ok(t.bridge.promptCalls[0]!.image !== undefined, 'the failed attempt still carried the image')
+    assert.equal(t.bridge.promptCalls[0]!.image, undefined)
     assert.equal((await t.service.getSnapshot()).revision, before.revision, 'failed send changes no state')
     assert.equal((await t.service.getChat()).messages.length, 0)
 
-    // Other bridge failures keep readable details under send-failed.
-    t.bridge.failNextPrompt = new Error('connection reset')
-    await assert.rejects(
-      () => t.service.sendMessage({ text: '再试一次', pageImage: pageImage() }),
-      (error: any) => error.code === 'send-failed' && /connection reset/.test(error.message),
-    )
-    // A later attempt succeeds and sends image + text (never text alone).
-    const ok = await t.service.sendMessage({ text: '再试一次', pageImage: pageImage() })
+    // A later attempt succeeds with a text-only metadata prompt.
+    const ok = await t.service.sendMessage({ text: '再试一次' })
     assert.equal(ok.sent, true)
-    assert.equal(t.bridge.promptCalls.length, 3)
-    assert.ok(t.bridge.promptCalls.every(call => call.image !== undefined), 'every PDF attempt carries an image')
+    assert.equal(t.bridge.promptCalls.length, 2)
+    assert.equal(t.bridge.promptCalls[1]!.image, undefined)
   } finally {
     await t.cleanup()
   }
 })
 
 test('DshSessionBridge sends text then image content part, keeps queue envelope/requestId, and maps image errors', async () => {
+  // The low-level bridge still supports an optional image part; no Reader chat/sync flow calls it with one.
   const prompts: Array<{ request: any; signal: unknown }> = []
   let promptError: unknown = null
   const controller: SessionControllerLike = {
@@ -214,7 +177,7 @@ test('DshSessionBridge sends text then image content part, keeps queue envelope/
     },
   }
   const bridge = new DshSessionBridge(controller, { workspaceDir: 'x', randomUUID: () => 'fixed-1' })
-  const image = pageImage({ name: 'page 2.jpg' })
+  const image = legacyPageImage({ name: 'page 2.jpg' })
   await bridge.sendPrompt('session-1', '页面文字', image)
   assert.equal(prompts.length, 1)
   assert.deepEqual(prompts[0]!.request, {
@@ -223,7 +186,7 @@ test('DshSessionBridge sends text then image content part, keeps queue envelope/
     mode: 'queue',
     content: [
       { type: 'text', text: '页面文字' },
-      { type: 'image', mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, name: 'page 2.jpg' },
+      { type: 'image', mediaType: 'image/jpeg', data: LEGACY_IMAGE_BASE64, name: 'page 2.jpg' },
     ],
   })
   assert.ok(prompts[0]!.signal instanceof AbortSignal)
@@ -232,8 +195,8 @@ test('DshSessionBridge sends text then image content part, keeps queue envelope/
   // Without a name/without an image the older envelopes stay unchanged.
   await bridge.sendPrompt('session-1', '纯文本')
   assert.deepEqual(prompts[1]!.request.content, [{ type: 'text', text: '纯文本' }])
-  await bridge.sendPrompt('session-1', '无名称图片', pageImage({ name: undefined }))
-  assert.deepEqual(prompts[2]!.request.content[1], { type: 'image', mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64 })
+  await bridge.sendPrompt('session-1', '无名称图片', legacyPageImage({ name: undefined }))
+  assert.deepEqual(prompts[2]!.request.content[1], { type: 'image', mediaType: 'image/jpeg', data: LEGACY_IMAGE_BASE64 })
 
   // DSH session/attachment-invalid + reason MODEL_DOES_NOT_SUPPORT_IMAGES (nested in data or message).
   promptError = Object.assign(new Error('attachments validation failed: MODEL_DOES_NOT_SUPPORT_IMAGES'), {
@@ -289,95 +252,79 @@ test('prompt error helpers recognize unsupported-image variants and preserve oth
   assert.ok(!(mapped instanceof SessionPromptError))
 })
 
-test('PDF sync sends the target page image only for sync+bound+next, persists failures without rollback, and never sends text', async () => {
+test('PDF sync sends target-page metadata only for sync+bound+next and persists failures without rollback', async () => {
   const t = await pdfSetup({ pages: 4 })
   try {
     t.bridge.addSession({ id: 'session-pdf-sync', title: 'PDF sync', updatedAt: 10 })
     await t.service.bindSession('session-pdf-sync')
     await t.service.setMode('sync')
 
-    // Missing image: page persists, lastSync records failure, zero prompts.
-    const missing = await t.service.page({ pageIndex: 1, reason: 'next' })
-    assert.equal(missing.snapshot.pageIndex, 1)
-    assert.equal(missing.snapshot.lastSync?.pageIndex, 1)
-    assert.equal(missing.snapshot.lastSync?.status, 'failed')
-    assert.match(missing.snapshot.lastSync?.message ?? '', /缺少当前页图片/)
-    assert.equal(t.bridge.promptCalls.length, 0)
-
-    // Invalid image: same — page persists, failure recorded, nothing sent.
-    const badImage = await t.service.page({ pageIndex: 2, reason: 'next', pageImage: pageImage({ data: '!!!' }) })
-    assert.equal(badImage.snapshot.pageIndex, 2)
-    assert.equal(badImage.snapshot.lastSync?.status, 'failed')
-    assert.match(badImage.snapshot.lastSync?.message ?? '', /Base64/)
-    assert.equal(t.bridge.promptCalls.length, 0)
-
-    // Jump/prev/silent/unbound/consecutive-only rules: no prompt and no pageImage needed.
-    assert.equal((await t.service.page({ pageIndex: 0, reason: 'prev' })).snapshot.lastSync?.status, 'failed', 'prev keeps previous lastSync')
-    assert.equal((await t.service.page({ pageIndex: 3, reason: 'jump' })).snapshot.lastSync?.status, 'failed', 'jump keeps previous lastSync')
-    assert.equal((await t.service.page({ pageIndex: 2, reason: 'prev' })).snapshot.lastSync?.status, 'failed')
-    assert.equal((await t.service.page({ pageIndex: 0, reason: 'jump' })).snapshot.pageIndex, 0)
-    const silent = await t.service.page({ pageIndex: 1, reason: 'next' })
-    assert.equal(t.bridge.promptCalls.length, 0)
-    assert.equal(silent.snapshot.lastSync?.status, 'failed')
-
-    // Succesful next sync with image at index 1 (page 2).
-    await t.service.setMode('sync')
+    // A normal next-page turn succeeds with metadata only; no image is rendered or required.
     const at = 1_800_000_777_000
     t.setNow(at)
-    const image = pageImage({ name: 'page-2.jpg' })
-    const sent = await t.service.page({ pageIndex: 2, reason: 'next', pageImage: image })
-    assert.equal(sent.snapshot.pageIndex, 2)
-    assert.deepEqual(sent.snapshot.lastSync, { pageIndex: 2, at, status: 'sent' })
+    const sent = await t.service.page({ pageIndex: 1, reason: 'next', pageImage: legacyPageImage() } as any)
+    assert.equal(sent.snapshot.pageIndex, 1)
+    assert.deepEqual(sent.snapshot.lastSync, { pageIndex: 1, at, status: 'sent' })
     assert.equal(t.bridge.promptCalls.length, 1)
     const call = t.bridge.promptCalls[0]!
     assert.equal(call.sessionId, 'session-pdf-sync')
-    assert.deepEqual(call.image, image)
+    assert.equal(call.image, undefined, 'PDF sync never attaches an image, even if a legacy client sent one')
     const lines = call.text.split('\n')
-    assert.equal(lines[0], 'DSH Reader 自动同步 · 第 3 / 4 页')
-    assert.equal(lines[1], `${TITLE_PREFIX_SYNC} 第 3 / 4 页 · 书名：《Layout Paper》 · PDF`)
+    assert.equal(lines[0], 'DSH Reader 自动同步 · 第 2 / 4 页')
+    assert.equal(lines[1], `${TITLE_PREFIX_SYNC} 第 2 / 4 页 · 书名：《Layout Paper》 · PDF · bookId：${t.bookId} · pageIndex 1`)
     assert.equal(lines[2], '')
-    assert.ok(call.text.includes('页面图片'))
+    assert.ok(call.text.includes('只发送 PDF 的页码等阅读元数据'))
+    assert.ok(call.text.includes('未附带页面图片或正文'))
+    assert.ok(!call.text.includes('所附的当前页图片'))
     assert.ok(!call.text.includes('章节：'))
     assert.ok(!call.text.includes('原文：'))
 
-    // Model does not support images: failure recorded with the clear message; page stays; no text retried.
-    t.bridge.failNextPrompt = new SessionPromptError('image-unsupported', IMAGE_UNSUPPORTED_MESSAGE)
+    // A bridge failure is recorded without rolling back the page; no image-specific retry happens.
+    t.bridge.failNextPrompt = new Error('bridge down')
     t.setNow(at + 1000)
-    const unsupported = await t.service.page({ pageIndex: 3, reason: 'next', pageImage: image })
-    assert.equal(unsupported.snapshot.pageIndex, 3, 'failed sync never rolls back the page')
-    assert.deepEqual(unsupported.snapshot.lastSync, {
-      pageIndex: 3,
+    const failed = await t.service.page({ pageIndex: 2, reason: 'next' })
+    assert.equal(failed.snapshot.pageIndex, 2, 'failed sync never rolls back the page')
+    assert.deepEqual(failed.snapshot.lastSync, {
+      pageIndex: 2,
       at: at + 1000,
       status: 'failed',
-      message: IMAGE_UNSUPPORTED_MESSAGE,
+      message: 'bridge down',
     })
-    assert.equal(t.bridge.promptCalls.length, 2, 'exactly one failed attempt; never a text-only retry')
-    assert.ok(t.bridge.promptCalls.every(entry => entry.image !== undefined))
+    assert.equal(t.bridge.promptCalls.length, 2, 'exactly one failed attempt')
+    assert.ok(t.bridge.promptCalls.every(entry => entry.image === undefined))
+
+    // A later next succeeds; the previous failure does not block it.
+    t.bridge.failNextPrompt = null
+    t.setNow(at + 2000)
+    const recovered = await t.service.page({ pageIndex: 3, reason: 'next' })
+    assert.equal(recovered.snapshot.pageIndex, 3)
+    assert.deepEqual(recovered.snapshot.lastSync, { pageIndex: 3, at: at + 2000, status: 'sent' })
+    assert.equal(t.bridge.promptCalls.length, 3)
 
     // Next at the last page is a no-op (no prompt, lastSync untouched).
-    const rev = unsupported.snapshot.revision
-    const atEnd = await t.service.page({ pageIndex: 3, reason: 'next', pageImage: image })
+    const rev = recovered.snapshot.revision
+    const atEnd = await t.service.page({ pageIndex: 3, reason: 'next' })
     assert.equal(atEnd.snapshot.pageIndex, 3)
     assert.equal(atEnd.snapshot.revision, rev)
-    assert.deepEqual(atEnd.snapshot.lastSync, unsupported.snapshot.lastSync)
-    assert.equal(t.bridge.promptCalls.length, 2)
+    assert.deepEqual(atEnd.snapshot.lastSync, recovered.snapshot.lastSync)
+    assert.equal(t.bridge.promptCalls.length, 3)
   } finally {
     await t.cleanup()
   }
 })
 
-test('PDF sync does not send when silent or unbound; EPUB/Markdown ignore an accidental pageImage', async () => {
+test('PDF sync does not send when silent/unbound; non-consecutive jumps do not send; EPUB/Markdown sync stays metadata-only', async () => {
   const t = await pdfSetup({ pages: 3 })
   try {
     // Unbound + sync: page moves, no session is auto-created, no lastSync.
     await t.service.setMode('sync')
-    const unbound = await t.service.page({ pageIndex: 1, reason: 'next', pageImage: pageImage() })
+    const unbound = await t.service.page({ pageIndex: 1, reason: 'next' })
     assert.equal(unbound.snapshot.pageIndex, 1)
     assert.equal(unbound.snapshot.lastSync, null)
     assert.equal(t.bridge.createCalls, 0)
     assert.equal(t.bridge.promptCalls.length, 0)
 
-    // Silent + bound: no image is sent or needed.
+    // Silent + bound: no prompt.
     t.bridge.addSession({ id: 'session-pdf-silent', title: 'Silent', updatedAt: 10 })
     await t.service.bindSession('session-pdf-silent')
     await t.service.setMode('silent')
@@ -386,11 +333,11 @@ test('PDF sync does not send when silent or unbound; EPUB/Markdown ignore an acc
     assert.equal(silent.snapshot.lastSync, null)
     assert.equal(t.bridge.promptCalls.length, 0)
 
-    // Text book: pageImage is ignored; sync sends the normal text prompt with no image part.
+    // Text book: sync sends its metadata-only prompt with no image part.
     const md = await t.service.importBook({ filename: 'sync.md', dataBase64: toBase64(markdownFixture()) })
     await t.service.openBook(md.book.id)
     await t.service.setMode('sync')
-    const moved = await t.service.page({ pageIndex: 1, reason: 'next', pageImage: pageImage() })
+    const moved = await t.service.page({ pageIndex: 1, reason: 'next' })
     assert.equal(moved.snapshot.pageIndex, 1)
     assert.equal(moved.snapshot.lastSync?.status, 'sent')
     assert.equal(t.bridge.promptCalls.length, 1)
@@ -398,58 +345,89 @@ test('PDF sync does not send when silent or unbound; EPUB/Markdown ignore an acc
     assert.equal(call.image, undefined, 'text sync never attaches a PDF page image')
     assert.ok(call.text.includes('章节：'))
     assert.ok(call.text.includes('自动同步'))
+    assert.ok(call.text.includes('reader_read_page'))
+
+    // A PDF jump is not a sync trigger even though the session remains bound.
+    await t.service.openBook(t.bookId)
+    const beforeJumpCalls = t.bridge.promptCalls.length
+    await t.service.goto({ pageIndex: 0 })
+    await t.service.page({ pageIndex: 2, reason: 'jump' })
+    assert.equal(t.bridge.promptCalls.length, beforeJumpCalls, 'jumps never send sync prompts')
   } finally {
     await t.cleanup()
   }
 })
 
-test('RPC routes validate pageImage on sendMessage and page and pass valid images through to PDF sends', async () => {
+test('RPC routes ignore legacy pageImage on sendMessage/page and PDF sends work without images', async () => {
   const t = await pdfSetup({ pages: 3 })
   try {
     t.bridge.addSession({ id: 'session-pdf-route', title: 'Route', updatedAt: 10 })
     await t.service.bindSession('session-pdf-route')
     await t.service.setMode('sync')
 
-    for (const bad of [
-      'string',
-      null,
-      { mediaType: 'image/gif', data: PAGE_IMAGE_BASE64 },
-      { mediaType: 'image/jpeg', data: '' },
-      { mediaType: 'image/jpeg', data: 'not base64' },
-      { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, name: '../escape.jpg' },
-      { mediaType: 'image/jpeg', data: PAGE_IMAGE_BASE64, width: -1 },
-    ]) {
-      const sent = await rpc(t.service, { op: 'sendMessage', text: 'hi', pageImage: bad })
-      assert.equal(sent.body.ok, false, JSON.stringify(bad))
-      assert.equal(sent.body.error.code, 'invalid-image', JSON.stringify(sent.body))
-      const paged = await rpc(t.service, { op: 'page', pageIndex: 1, reason: 'next', pageImage: bad })
-      assert.equal(paged.body.ok, false)
-      assert.equal(paged.body.error.code, 'invalid-image')
-    }
-    const missing = await rpc(t.service, { op: 'sendMessage', text: 'hi' })
-    assert.equal(missing.body.ok, false)
-    assert.equal(missing.body.error.code, 'pdf-image-required')
-    assert.equal(t.bridge.promptCalls.length, 0)
-    assert.equal((await t.service.getSnapshot()).pageIndex, 0)
-
-    const payload = pageImage({ width: 1414, height: 2000 })
-    const sent = await rpc(t.service, { op: 'sendMessage', text: '这一页讲什么？', pageImage: payload })
+    // Legacy fields are ignored (not validated, not forwarded): malformed image data cannot block a send.
+    const legacyBad = { mediaType: 'image/gif', data: 'not base64!', name: '../escape.jpg' }
+    const sent = await rpc(t.service, { op: 'sendMessage', text: '这一页讲什么？', pageImage: legacyBad })
     assert.equal(sent.body.ok, true, JSON.stringify(sent.body))
     assert.equal(sent.body.value.sent, true)
-    assert.deepEqual(t.bridge.promptCalls[0]!.image, payload)
+    assert.equal(t.bridge.promptCalls.length, 1)
+    assert.equal(t.bridge.promptCalls[0]!.image, undefined)
+    assert.ok(t.bridge.promptCalls[0]!.text.includes(`PDF：《Layout Paper》 · bookId：${t.bookId}`))
+    assert.ok(t.bridge.promptCalls[0]!.text.includes('位置：第 1 / 3 页（pageIndex 0）'))
 
-    const paged = await rpc(t.service, { op: 'page', pageIndex: 1, reason: 'next', pageImage: payload })
+    const paged = await rpc(t.service, { op: 'page', pageIndex: 1, reason: 'next', pageImage: legacyBad })
     assert.equal(paged.body.ok, true, JSON.stringify(paged.body))
     assert.equal(paged.body.value.snapshot.pageIndex, 1)
     assert.equal(paged.body.value.snapshot.lastSync.status, 'sent')
     assert.equal(t.bridge.promptCalls.length, 2)
-    assert.deepEqual(t.bridge.promptCalls[1]!.image, payload)
+    assert.equal(t.bridge.promptCalls[1]!.image, undefined)
+    assert.ok(t.bridge.promptCalls[1]!.text.includes('第 2 / 3 页 · 书名'))
+    assert.ok(t.bridge.promptCalls[1]!.text.includes('pageIndex 1'))
   } finally {
     await t.cleanup()
   }
 })
 
-test('agent tools handle PDF state/TOC/navigation/turn/annotations and restrict text-only tools with pdf-no-text', async () => {
+test('reader_read_page extracts a PDF page text layer on demand without moving the reading position or sending a message', async () => {
+  const t = await pdfSetup({ pages: 4, texts: ['', 'Second page PDF text'] })
+  try {
+    // Reading page 2 (zero-based 1) returns its text layer; page 1 has no text layer.
+    const blank = await t.service.readPage({ pageIndex: 0 })
+    if (!('hasTextLayer' in blank.page)) throw new Error('expected a PDF text-layer page detail')
+    assert.equal(blank.page.format, 'pdf')
+    assert.equal(blank.page.text, '')
+    assert.equal(blank.page.hasTextLayer, false)
+    assert.equal(blank.snapshot.pageIndex, 0)
+
+    const second = await t.service.readPage({ pageIndex: 1 })
+    if (!('hasTextLayer' in second.page)) throw new Error('expected a PDF text-layer page detail')
+    assert.equal(second.page.format, 'pdf')
+    assert.equal(second.page.text, 'Second page PDF text')
+    assert.equal(second.page.totalChars, 'Second page PDF text'.length)
+    assert.equal(second.page.truncated, false)
+    assert.equal(second.page.hasTextLayer, true)
+    assert.equal(second.snapshot.pageIndex, 0, 'reading a page does not move the shared reading position')
+    assert.equal(t.bridge.promptCalls.length, 0, 'reading a page never sends a session message')
+
+    // The agent-facing tool exposes the same on-demand read with an explicit bookId/pageIndex.
+    const tools = new Map<string, ToolDefinitionLike>()
+    for (const tool of createReaderTools(t.service)) tools.set(tool.name, tool)
+    const readPage = tools.get('reader_read_page')!
+    const value = await readPage.execute({ bookId: t.bookId, pageIndex: 1 }, { callId: 'c', name: 'reader_read_page', arguments: {} }) as any
+    assert.equal(value.page.format, 'pdf')
+    assert.equal(value.page.text, 'Second page PDF text')
+    assert.equal(value.page.pageIndex, 1)
+    assert.equal(value.snapshot.pageIndex, 0)
+    await assert.rejects(
+      () => readPage.execute({ bookId: t.bookId, pageIndex: 4 }, { callId: 'c', name: 'reader_read_page', arguments: {} }),
+      (error: any) => error.code === 'page-invalid',
+    )
+  } finally {
+    await t.cleanup()
+  }
+})
+
+test('agent tools handle PDF state/TOC/navigation/turn/annotations and on-demand page text; unsupported text operations use pdf-no-text', async () => {
   const t = await pdfSetup({ pages: 4 })
   try {
     // A text book with annotations, then activate the PDF: annotations must not leak into PDF tool results.
@@ -508,7 +486,7 @@ test('agent tools handle PDF state/TOC/navigation/turn/annotations and restrict 
     await assert.rejects(() => call('reader_goto', { tocId: 'pdf-toc-99' }), (error: any) => error.code === 'location-invalid' && /PDF 目录项不存在/.test(error.message))
     await assert.rejects(() => call('reader_goto', { tocId: 'pdf-toc-3' }), (error: any) => error.code === 'location-invalid' && /没有可定位的页码/.test(error.message))
     await assert.rejects(() => call('reader_goto', { tocId: 'nope' }), (error: any) => error.code === 'location-invalid')
-    await assert.rejects(() => call('reader_goto', { chapterIndex: 0 }), (error: any) => error.code === 'pdf-no-text' && /页面图片共读/.test(error.message))
+    await assert.rejects(() => call('reader_goto', { chapterIndex: 0 }), (error: any) => error.code === 'pdf-no-text' && /不支持此文本操作/.test(error.message))
     await assert.rejects(() => call('reader_goto', { pageIndex: 99 }), (error: any) => error.code === 'page-invalid')
     assert.equal((await t.service.getSnapshot()).pageIndex, 2, 'failed locations do not move the reader')
 
@@ -535,10 +513,23 @@ test('agent tools handle PDF state/TOC/navigation/turn/annotations and restrict 
     assert.equal(t.bridge.promptCalls.length, 0, 'agent navigation never triggers sync')
     assert.equal((await t.service.getSnapshot()).lastSync, null)
 
-    // Text-only tools reject PDFs with a clear, actionable error.
-    const rejectsPdfNoText = (error: any): boolean => error.code === 'pdf-no-text' && /固定版式页面/.test(error.message) && /页面图片共读/.test(error.message)
-    await assert.rejects(() => call('reader_read_page', { pageIndex: 0 }), rejectsPdfNoText)
-    await assert.rejects(() => call('reader_read_page'), rejectsPdfNoText)
+    // Page text is available on demand; these fixture pages have no text layer, so the result is explicit and empty.
+    const pdfPage = await call('reader_read_page', { pageIndex: 0 })
+    assert.equal(pdfPage.page.format, 'pdf')
+    assert.equal(pdfPage.page.bookId, t.bookId)
+    assert.equal(pdfPage.page.pageIndex, 0)
+    assert.equal(pdfPage.page.pageCount, 4)
+    assert.equal(pdfPage.page.text, '')
+    assert.equal(pdfPage.page.totalChars, 0)
+    assert.equal(pdfPage.page.truncated, false)
+    assert.equal(pdfPage.page.hasTextLayer, false)
+    assert.match(pdfPage.page.note, /没有可提取的文本层/)
+    assert.equal(pdfPage.snapshot.pageIndex, 0, 'read_page never moves the reading position')
+    const currentPdfPage = await call('reader_read_page')
+    assert.equal(currentPdfPage.page.pageIndex, 0)
+
+    // Chapter/search/context tools still reject PDFs with a clear, actionable error.
+    const rejectsPdfNoText = (error: any): boolean => error.code === 'pdf-no-text' && /固定版式页面/.test(error.message) && /不支持此文本操作/.test(error.message) && /reader_read_page/.test(error.message)
     await assert.rejects(() => call('reader_read_chapter', { chapterIndex: 0 }), rejectsPdfNoText)
     await assert.rejects(() => call('reader_search', { query: 'Method' }), rejectsPdfNoText)
     await assert.rejects(() => call('reader_get_context', { chapterIndex: 0, start: 0, end: 5 }), rejectsPdfNoText)

@@ -1,10 +1,37 @@
 # 验证记录（0.1.0）
 
-日期：2026-12-21（初版）；2026-12-23 更新（标记改色/删除；移除成功提示并让浮窗在操作后保持打开；移除系统提示注入）；2026-12-24 更新（富文本渲染：EPUB/Markdown 图片、公式、表格、列表/行内排版、选区映射与资产路由；同日完成 Markdown 正文的真实 DSH 桌面端验收）；**2026-12-24 更新（PDF 轮次：固定版式 PDF 阅读、流式导入与源文件 Range、PDF.js 资源路由、页面图片手动共读与同步发图、3 本真实 PDF 的桌面端验收，以及最终自动化复验）**。环境：Windows，DeepSeek Harness Desktop `0.3.0-rc.2`（打包版），DSH Reader `@dsh-reader/plugin@0.1.0`，Node 24.24.0 / esbuild 0.25.12 / TypeScript 5.9.3 / temml 0.14.1 / pdfjs-dist 6.5.438。
+日期：2026-12-21（初版）；2026-12-23 更新（标记改色/删除；移除成功提示并让浮窗在操作后保持打开；移除系统提示注入）；2026-12-24 更新（富文本渲染：EPUB/Markdown 图片、公式、表格、列表/行内排版、选区映射与资产路由；同日完成 Markdown 正文的真实 DSH 桌面端验收）；2026-12-24 更新（PDF 轮次：固定版式 PDF 阅读、流式导入与源文件 Range、PDF.js 资源路由、当时的手动页面图片共读与同步发图、3 本真实 PDF 的桌面端验收，以及最终自动化复验）；**2026-12-26 更新（全部格式提示词元数据化 + PDF 按需页文本：EPUB/Markdown 手动提问与自动同步不再内嵌当前页正文，改由 Agent 按 `bookId`/`pageIndex` 调用 `reader_read_page`；PDF 手动提问与同步也不再发送页面图片，只发送 `bookId`/`pageIndex`/书名/进度等元数据；同时 `reader_read_page` 现可按需提取指定 PDF 页的文本层，不做 OCR，扫描页返回空文本并标记 `hasTextLayer:false`；自动化复验通过，未重新实机验收）**。环境：Windows，DeepSeek Harness Desktop `0.3.0-rc.2`（打包版），DSH Reader `@dsh-reader/plugin@0.1.0`，Node 24.24.0 / esbuild 0.25.12 / TypeScript 5.9.3 / temml 0.14.1 / pdfjs-dist 6.5.438。
 
 ## 1. 自动化检查
 
-### 1.0 2026-12-24 PDF 轮次最终复验（当前基线）
+### 1.0 2026-12-26 全部格式提示词元数据化 + PDF 按需页文本复验（当前基线）
+
+按交付顺序执行（**未运行 `pack-release.mjs`**）：
+
+```powershell
+node scripts/build.mjs
+node node_modules/typescript/bin/tsc --noEmit
+node node_modules/tsx/dist/cli.mjs --test "tests/**/*.test.ts"
+node scripts/verify-package.mjs
+```
+
+结果：
+
+- 类型检查：`tsc --noEmit` 退出码 0，0 错误。
+- 构建：退出码 0。`dist/index.js` **3,066,406 bytes（约 2994.5 KiB）**（Host）；`dist/client.js` **2,038,202 bytes（约 1990.4 KiB）**（Client）；`dist/pdfjs/` 未变（190 个文件，4471.9 KiB）。
+- 测试：全量 **391 / 391 通过，0 失败**（`tests 391`, `suites 41`, `pass 391`, `fail 0`, `cancelled 0`, `skipped 0`, `todo 0`）；分层单独运行同样全部通过：**核心 158 / 158**、**Host 95 / 95**、**Client 138 / 138**。
+- 包校验：`node scripts/verify-package.mjs` 退出码 0（Host 导出、Client slots、manifest/icon/locale 与 bundles 全部通过）。
+- 覆盖变化：
+  - `tests/host/prompt.test.ts`：EPUB/Markdown 手动消息只含压缩后的阅读元数据（`bookId`、`pageIndex`、章节、进度、字符范围）与精确的 `reader_read_page({ bookId, pageIndex })` 提示，**不含当前页正文**；任意大的页面文本都不再被截断写入；其他书的选中引用仍带书名标记；同步提示保留首行/第二行标记并改为正文未附带 + 精确读取提示。
+  - `tests/host/sessions.test.ts`：真实发送路径的 `sendMessage` 断言当前页正文不进入 prompt、工具提示与页码正确，选中引用的原文/前文/后文仍进入 prompt。
+  - `tests/host/sync.test.ts`：真实翻页同步断言内嵌正文为空并带精确读取调用；新增回归：同步消息发出后阅读器继续跳到第 5 页，按消息里的 `bookId`/`pageIndex` 仍可读到第 2 页原文。
+  - `tests/host/pdf-ai.test.ts`：PDF prompt 只含书名、`bookId`、页码/`pageIndex`、进度、“仅元数据、未附带页面图片或正文”的说明与 `reader_read_page({ bookId, pageIndex })` 按需读取提示；手动 `sendMessage` 无图片即可发送（`call.image === undefined`），忽略待发送文本引用且不消费；旧客户端附带的 `pageImage` 被忽略；PDF 同步只在 sync+bound+next 时发送目标页元数据，无图片也不影响成功，bridge 失败记录 `lastSync.status='failed'` 且不回滚页码；RPC `sendMessage`/`page` 对旧 `pageImage` 字段不校验、不转发；`reader_read_page` 对文本型 PDF 返回指定页文本层，对空白/无文本层页返回 `text:""`、`hasTextLayer:false` 与提示，显式 `bookId`/`pageIndex` 读取不移动位置、不发送消息、越界报 `page-invalid`；`reader_read_chapter`/`reader_search`/`reader_get_context` 仍以 `pdf-no-text` 拒绝并提示改用 `reader_read_page`。
+  - `tests/host/pdf.test.ts`：PDF 翻页持久化与同步在没有图片时记录 `status:'sent'` 并发送纯文本元数据（原先“缺图失败”断言已随行为更新）；`readPage` 对空白 PDF 页返回 PDF 页文本层详情（空文本、`hasTextLayer:false`、提示）而不是旧 `pdf-no-text`。
+  - `tests/client/pdf-context.test.ts`：活动书格式解析、底层离屏渲染函数保留回归、ChatSidebar 的 PDF 提示更新为“只发送当前页码等阅读元数据，不附带页面图片或正文”。
+- 移除的测试/代码：`src/host/pdf-image.ts`、`src/client/pdf-sharing.ts` 及其附件校验/发送测试已删除；`tests/client/pdf-context.test.ts` 承接仍保留的活跃书格式、底层渲染函数与 UI 提示测试。新增 `src/host/pdf-text.ts` 与按需 PDF 页文本测试；全量测试从 400 调整到 391（删减旧图片路径测试并新增文本层抽取回归）。
+- **未覆盖/未验证**：本轮没有真实 DSH 桌面端复验，因此“真实模型会先调用 `reader_read_page` 再作答”“同步自动回合在真实会话中按新提示读取所指页面”“真实 PDF 的文本层提取质量/扫描页空文本在真实模型中的表现”仅有单测/提示词构造证据，不作为实机结论；未重新生成发布 tarball。
+
+### 1.0.1 2026-12-24 PDF 轮次最终复验（历史）
 
 按交付顺序执行（**未运行 `pack-release.mjs`**）：
 
@@ -32,7 +59,7 @@ node scripts/make-notices.mjs
 - 第三方声明：`node scripts/make-notices.mjs` 重新生成 `THIRD_PARTY_NOTICES.md`（**24 个生产依赖**，130.5 KiB，文件 133,638 bytes），确认含 `pdfjs-dist 6.5.438 | Apache-2.0`，以及 `cmaps/LICENSE`、`standard_fonts/LICENSE_FOXIT`、`standard_fonts/LICENSE_LIBERATION`、`wasm/LICENSE_JBIG2`/`LICENSE_OPENJPEG`/`LICENSE_PDFJS_JBIG2`/`LICENSE_PDFJS_OPENJPEG`/`LICENSE_PDFJS_QCMS`/`LICENSE_PDFJS_QUICKJS`/`LICENSE_QCMS`/`LICENSE_QUICKJS` 声明段。
 - 发布 tarball：本轮**未运行** `pack-release.mjs`（由主代理在交付前打包并生成 `release/SHA256SUMS.txt`），因此这里不记录最终 tarball 大小/SHA-256；此前 pdf-backend 阶段的一次临时打包约 3587.6 KiB / 207 files，仅作历史参考，不是最终包。`scripts/pack-release.mjs` 已包含对 `worker.mjs`、CMaps、标准字体、WASM 的包内容检查。
 
-### 1.1 PDF 轮次自动化覆盖（2026-12-24）
+### 1.1 PDF 轮次自动化覆盖（2026-12-24，历史；页面图片发送已被 2026-12-26 元数据化取代）
 
 - **Host PDF**（`tests/host/pdf.test.ts` + `tests/host/pdf-helpers.ts`）：流式导入写入 `books/<id>.source.pdf`、Book JSON 保持小体积（不含 `%PDF-` 字节）、状态提交与首本自动打开；分块/chunked body 不受 64 MB RPC 限制；坏文件名/空文件/非 PDF/损坏 PDF/用户密码与仅所有者密码加密文件均拒绝且不留下文件或状态；流错误/请求 abort 清理临时文件；PDF 翻页持久化与 snapshot 元数据、同步无图记录失败且不发送文本；大纲深度/条数/标题与书名/作者上限；服务重建后 PDF 仍可读、删除移除 `source.pdf`/Book JSON/状态；源文件路由 200/206/HEAD/416/404/405；PDF.js 静态路由白名单/MIME/Cache-Control/穿越拒绝/405；`registerReaderRoutes` 精确注册 5 条路由、失败回滚、幂等 disposer；默认 `dist/pdfjs/` 可被默认静态路由服务。
 - **Host PDF AI**（`tests/host/pdf-ai.test.ts`）：PDF prompt 构造（用户问题在首行/同步头完整/绝不含页面正文）；`validatePdfPageImage` 仅接受有界 JPEG/PNG base64 与可选安全元数据；手动 `sendMessage` 必须带图、忽略 pending quotes、图片为 content 第二项；模型/图片错误映射并保留未发送输入、绝不发纯文本；`DshSessionBridge.sendPrompt` 发送 text+image content 且保留 queue envelope/requestId，图片错误映射；`image-unsupported` 变体识别与其错误详情保留；PDF 同步只在 sync+bound+next 发送目标页图片，失败持久化且不回滚、绝不发文本；静默/未绑定时不发送、EPUB/Markdown 忽略误传 `pageImage`；RPC 对 `sendMessage`/`page` 的 `pageImage` 校验与透传；Agent 工具对 PDF 的 state/TOC/导航/翻页/annotations 与文本工具的 `pdf-no-text`。
@@ -101,7 +128,7 @@ node scripts/make-notices.mjs
 
 **本轮验收边界**：EPUB 正文的图片提取/显示与 MathML 富文本渲染目前仅由自动化测试覆盖（解析、资产存储/路由、白名单与 SSR 渲染），尚未在真实 DSH 中单独导入 EPUB 实测。真实桌面端未逐项走查的边界还包括：浅色主题观感、图片加载失败 alt、非法 TeX 回退、宽表格横纵滚动、跨块/原子节点拖选端点，以及表格单元格标记修复后的再次实机复验。
 
-### 2.2 固定版式 PDF 桌面端验收（2026-12-24 PDF 轮次，深色主题）
+### 2.2 固定版式 PDF 桌面端验收（2026-12-24 PDF 轮次，历史；当时发送页面图片，当前已改为仅元数据）
 
 以下均在 Windows DSH Desktop `0.3.0-rc.2` 的真实桌面会话中通过 DSH Reader 完成。测试使用用户提供的 3 个本机 PDF（文件未复制进仓库，验证后已从书库删除；`books/*.source.pdf` 仅在本机 DSH 数据目录中短暂存在）：
 
@@ -160,15 +187,15 @@ node scripts/make-notices.mjs
 - **窄屏/移动宽度与触屏**：CSS 以 ResizeObserver + 容器查询做 <1100 / <860 退化，单测检查断点存在；未在真实窄窗口/触屏上逐项操作（浮窗在窄屏下保持打开的效果未窄屏实测；PDF 的拖拽平移只覆盖鼠标 pointer，不支持触屏手势）。
 - **其他 DSH 平台**：仅 Windows DSH Desktop `0.3.0-rc.2` 实测；macOS/Linux/Web 未运行。Host 仅用 `node:path`/`os.homedir()` 等跨平台 API 与 DSH 服务。
 - **富文本实机验收（2026-12-24 轮次）**：已在真实 DSH 桌面端完成 §2.1 列出的 **Markdown 正文** 深色主题验收；**EPUB 富文本（图片提取/显示、MathML）仅由自动化测试覆盖，未在真实 DSH 中单独导入 EPUB 实测**。真实桌面端未逐项走查：浅色主题观感、图片加载失败 alt、非法 TeX 回退、宽表格横纵滚动、跨块/原子节点拖选端点；`dom-selection.ts` 的真实 DOM Range 拖选仍无浏览器级自动测试。表格单元格内标记高亮的修复目前仅由 SSR 回归测试验证，尚未再次实机复验。
-- **PDF 实机验收（2026-12-24 PDF 轮次）**：已完成 §2.2 列出的 3 本真实 PDF 的流式导入/渲染/大纲展示（仅展示，未点击跳转）、手动页面图片提问与同步发图，以及清理；**未在真实 DSH 中验证**：模型不支持图片的 UI 提示（仅 mock 单测）、加密 PDF 导入拒绝（仅 Host RC4 单测夹具）、超大文件/极慢网络/请求取消/存储失败的实机操作、页面渲染失败与重试/坏文件导入 UI、卡片拖拽、缩放/旋转/拖拽平移按钮的逐项操作（缩放/旋转/翻页由 headless Edge smoke 覆盖）、PDF 大纲点击跳转、浅色主题、真实触屏、PDF 外链/表单/JS 禁用（未构造文件）、PDF.js 真实 worker 与 fake-worker 回退检查、CMap/WASM 极端 PDF 的逐项验证。列表详见 §2.2。**以上未覆盖项不得写成“已实机验收”。**
-- **PDF 依赖与模型能力**：PDF 共读需要绑定会话的模型支持图片输入；不支持图片时的具体错误结构与中文提示由单元测试 mock 和源码映射覆盖，真实 DSH 的 DSH 版本差异/其它拒绝文案尚未逐项实测。`pdfjs-dist` 作为 Host external 依赖，安装/解压发布包后必须能用 Node 解析 `pdfjs-dist/legacy/build/pdf.mjs`（README/CONTRIBUTING 已注明）；未在无 `node_modules` 的裸 DSH 安装环境单独复验。最终 tarball 未在本轮复验中生成（由主代理打包）。
+- **PDF 实机验收（2026-12-24 PDF 轮次，历史）**：已完成 §2.2 列出的 3 本真实 PDF 的流式导入/渲染/大纲展示（仅展示，未点击跳转）、当时的手动页面图片提问与同步发图，以及清理。**当前版本已改为 PDF 消息仅发送页码元数据、不发送页面图片或正文，本轮的页面图片路径不代表当前行为；2026-12-26 轮次未重新做真实桌面验收。** 历史未覆盖边界包括加密 PDF 真实界面拒绝、超大文件/极慢网络/请求取消/存储失败的实机操作、页面渲染失败与重试/坏文件导入 UI、卡片拖拽、缩放/旋转/拖拽平移按钮、PDF 大纲点击跳转、浅色主题、真实触屏、PDF 外链/表单/JS 禁用、PDF.js 真实 worker 与 fake-worker 回退检查、CMap/WASM 极端 PDF 的逐项验证。列表详见 §2.2。**以上未覆盖项不得写成“已实机验收”。**
+- **PDF 依赖与模型能力**：当前 PDF 消息只发送页码等元数据，**不需要绑定会话的模型支持图片输入**；PDF 页面图片不在 Reader 消息/同步路径中生成或发送。PDF 页文本层只由 `reader_read_page` 按需调用 PDF.js legacy 的 `getTextContent` 提取（不做 OCR；扫描页返回空文本）；真实复杂排版/多栏/中文编码/扫描 PDF 的文本层提取质量本轮未做真实桌面复验。`pdfjs-dist` 作为 Host external 依赖，安装/解压发布包后必须能用 Node 解析 `pdfjs-dist/legacy/build/pdf.mjs`（README/CONTRIBUTING 已注明）；未在无 `node_modules` 的裸 DSH 安装环境单独复验。最终 tarball 未在本轮复验中生成（由主代理打包）。
 - **PDF 资源与体积**：`dist/pdfjs/` 4471.9 KiB（worker 1242.1 KiB、168 CMaps 1138.3 KiB、14 字体 756.2 KiB、7 WASM/JS 1335.3 KiB），Client 1997.2 KiB / Host 2991.1 KiB；发布包预期随 `dist/` 携带这些资源，最终 tarball 大小以打包结果为准。升级 PDF.js 必须重新构建、校验并重跑第三方声明与真实 DSH 验证。
 - **EPUB/Markdown 富文本边界**：EPUB 支持正文引用的 `<img>`、SVG `<image>`、`<picture>` 内 `<img>` 与 data URI 图片、MathML；不抓取 CSS 背景图、`srcset`、外部 URL，不渲染内联 SVG 矢量/Canvas，不保证 EPUB CSS/字体、固定版式 EPUB、漫画/扫描件、DRM 或复杂脚本（竖排/RTL）。Markdown 图片仅支持 `data:image/...`（外链/相对路径降级文本），任务列表、脚注与原始 HTML 不做富样式。单图超过 16 MB 或整书累计超过 64 MB 的图片跳过并保留 alt/题注。见 README 已知限制。
 - **公式与客户端体积**：`temml@0.14.1` 内联进 Client；不保证 Temml 覆盖所有 TeX 宏，解析失败回退源码，不保证与印刷排版逐像素一致。
-- **聊天/助手 Markdown**：仍由独立的轻量渲染器显示，不在书籍正文富文本范围内；聊天回复中的图片、公式、表格不会按书籍正文的富文本方式渲染；PDF 页面图片在会话日志中的展示/留存由 DSH 决定，Reader 侧栏只显示已提交文本/工具行。
-- **同步提示在 DSH 普通会话中的原始文本**：DSH 普通会话仍按普通用户消息展示自动同步页全文（EPUB/Markdown）或 PDF 同步说明+图片；阅读器侧栏用紧凑同步卡与 `<details>` 收敛，DSH 普通会话的脚手架文本已标明自动来源但未压缩成附件/结构化消息。
+- **聊天/助手 Markdown**：仍由独立的轻量渲染器显示，不在书籍正文富文本范围内；聊天回复中的图片、公式、表格不会按书籍正文的富文本方式渲染；Reader 侧栏只显示已提交文本/工具行。
+- **同步提示在 DSH 普通会话中的原始文本**：DSH 普通会话仍按普通用户消息展示自动同步的脚手架文本（EPUB/Markdown 为页码元数据 + 读取提示；PDF 为页码等元数据）；阅读器侧栏用紧凑同步卡与 `<details>` 收敛，DSH 普通会话的脚手架文本已标明自动来源但未压缩成附件/结构化消息。
 - **浅色主题下的高亮色板**：五种标记色使用固定色板而非主题 token，深色主题已实机确认五色可辨；浅色主题的实际观感尚未逐屏验收（界面其余颜色仍只来自 DSH 语义 token）。
 - **多 Reader 窗口/多用户并发**：同一 Host 进程内使用串行队列，多个窗口共享同一阅读状态；跨进程同时写不保证合并。
-- **模型耗时/队列**：同步模式快速连续翻页会把多条页面同步（含 PDF 页面图片）排入真实会话队列；测试了单次及失败场景，未做自动合并/节流。
+- **模型耗时/队列**：同步模式快速连续翻页会把多条页面元数据同步（EPUB/Markdown 还会各自触发页面读取工具）排入真实会话队列；测试了单次及失败场景，未做自动合并/节流。
 - **旧会话中的历史系统提示**：此前版本已收到的阅读上下文保存在旧会话日志中，重载/升级时 DSH 会由 section 生命周期追加一次撤销提示；历史日志不会被改写，新会话不再收到系统提示注入。
 - **测试痕迹**：PDF 轮次后 DSH 中仍保留临时会话“描述PDF第一页的论文标题”和验证期间误触新建的空白对话页；3 本测试 PDF 已删除，书库恢复 2 本原书，《共读的边界》恢复第 9 / 12 页；未保存/提交任何截图。

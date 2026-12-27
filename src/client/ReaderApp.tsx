@@ -21,18 +21,12 @@ import { copyTextToClipboard } from './clipboard'
 import { dragHasFiles, isActivatableTarget, isTypingTarget } from './dom'
 import { arrayBufferToBase64, collectImportableFiles, importErrorText, importPdfFile, importRejectKey, isPdfFilename } from './importing'
 import type { Translate } from './locales'
-import { nextChat, nextSessions, nextSnapshot } from './state'
+import { activeFormatOfSnapshot, nextChat, nextSessions, nextSnapshot } from './state'
 import { formatChapterEyebrow } from './messages'
 import { mapSelectionToRange, positionFloatingToolbar, type ToolbarPosition } from './selection'
 import { mapDomSelectionToChapterRange } from './dom-selection'
 import { ReaderPage } from './ReaderPage'
-import { PdfReader, type PdfReaderHandle } from './PdfReader'
-import {
-  activeFormatOfSnapshot,
-  buildPdfQuestionRequest,
-  buildPdfSyncPageRequest,
-  pdfImageErrorText,
-} from './pdf-sharing'
+import { PdfReader } from './PdfReader'
 import { SelectionToolbar, TOOLBAR_HEIGHT, TOOLBAR_WIDTH, type ActiveSelection } from './SelectionToolbar'
 import { HighlightToolbar, HIGHLIGHT_TOOLBAR_HEIGHT, HIGHLIGHT_TOOLBAR_WIDTH } from './HighlightToolbar'
 import { LibraryDialog, LibraryHome } from './Library'
@@ -213,7 +207,6 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
   const highlightToolbarRef = React.useRef<HTMLDivElement | null>(null)
   const readerScrollRef = React.useRef<HTMLDivElement | null>(null)
   /** Reserved for the AI page-image workflow (step 3): renders the current PDF page off-screen. */
-  const pdfViewerRef = React.useRef<PdfReaderHandle | null>(null)
   const importAbortRef = React.useRef<AbortController | null>(null)
   const fileInputRef = React.useRef<HTMLInputElement | null>(null)
   const pageInputRef = React.useRef<HTMLInputElement | null>(null)
@@ -624,19 +617,8 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
     stateEpochRef.current += 1
     setTurning(true)
     try {
-      // PDF sync renders the TARGET page first; only PDF + sync + bound + next
-      // qualifies. A render failure still turns the page without an image (the
-      // Host records a failed lastSync; it never sends text-only PDF prompts).
-      const pageTurn = await buildPdfSyncPageRequest({
-        snapshot: snap,
-        reason,
-        targetPageIndex: index,
-        viewer: pdfViewerRef.current,
-      })
-      if (pageTurn.imageError !== undefined && mountedRef.current && !isAbortError(pageTurn.imageError)) {
-        pushToast('error', t('chat.pdfSyncImageFailed', { page: index + 1 }))
-      }
-      const res = await rpc('page', pageTurn.request)
+      // PDF sync, like text sync, sends page metadata only; no page image is rendered.
+      const res = await rpc('page', { pageIndex: index, reason })
       if (!mountedRef.current) return false
       applyLocalSnapshot(res.snapshot)
       return true
@@ -975,30 +957,12 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
     try {
       const snap = snapshotRef.current
       let res: RpcMethods['sendMessage']['res']
-      if (snap && activeFormatOfSnapshot(snap) === 'pdf') {
-        // PDF: every question carries an off-screen render of the current page and
-        // never sends pending quotes or page text. Failure returns false so the
-        // composer restores the typed text; no text-only fallback is ever sent.
-        let request: RpcMethods['sendMessage']['req']
-        try {
-          request = await buildPdfQuestionRequest({
-            snapshot: snap,
-            viewer: pdfViewerRef.current,
-            text,
-            latestSnapshot: () => snapshotRef.current,
-          })
-        } catch (error) {
-          if (mountedRef.current && !isAbortError(error)) {
-            pushToast('error', t('chat.pdfImageFailed', { reason: pdfImageErrorText(error, t) }))
-          }
-          return false
-        }
-        res = await rpc('sendMessage', request)
-      } else {
-        // Explicit IDs: [] means "send without quotes"; omitted would default to every pending quote.
-        const referenceIds = snap ? snap.pendingReferences.map(ref => ref.id) : []
-        res = await rpc('sendMessage', { text, referenceIds })
-      }
+      // Explicit IDs: [] means "send without quotes"; omitted would default to every pending quote.
+      // PDF questions never attach (or consume) text quotes from another book.
+      const referenceIds = snap && activeFormatOfSnapshot(snap) !== 'pdf'
+        ? snap.pendingReferences.map(ref => ref.id)
+        : []
+      res = await rpc('sendMessage', { text, referenceIds })
       if (!mountedRef.current) return res.sent
       stateEpochRef.current += 1
       setSnapshot(prev => nextSnapshot(prev, res.snapshot, 'local'))
@@ -1485,7 +1449,6 @@ export function ReaderApp(props: ReaderAppProps): React.ReactElement {
                   >
                     {activeBook && activeBook.format === 'pdf' ? (
                       <PdfReader
-                        ref={pdfViewerRef}
                         t={t}
                         bookId={activeBook.id}
                         pageIndex={pageIndex}

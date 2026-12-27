@@ -20,6 +20,8 @@ export interface MakePdfOptions {
   title?: string
   author?: string
   outline?: PdfOutlineFixture[]
+  /** Optional ASCII text per page, written as a simple Helvetica text layer for extraction tests. */
+  texts?: string[]
 }
 
 function escapePdfText(value: string): string {
@@ -118,6 +120,30 @@ export function makePdfBytes(options: MakePdfOptions = {}): Uint8Array {
     for (const child of node.children) emit(child)
   }
   for (const root of roots) emit(root)
+
+  const hasText = Array.isArray(options.texts) && options.texts.some(text => typeof text === 'string' && text.length > 0)
+  const fontObjNo = hasText ? nextObj++ : undefined
+  if (fontObjNo !== undefined) {
+    objects[fontObjNo] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'
+  }
+  for (let index = 0; index < pageCount; index++) {
+    const text = options.texts?.[index]
+    if (typeof text !== 'string' || text.length === 0) continue
+    const contentObjNo = nextObj++
+    const lines = text.split(/\r?\n/)
+    const stream = [
+      'BT',
+      '/F1 12 Tf',
+      '20 260 Td',
+      ...lines.flatMap((line, lineIndex) => [
+        ...(lineIndex === 0 ? [] : ['0 -16 Td']),
+        `${escapePdfText(line)} Tj`,
+      ]),
+      'ET',
+    ].join('\n')
+    objects[contentObjNo] = `<< /Length ${Buffer.byteLength(stream, 'latin1')} >>\nstream\n${stream}\nendstream`
+    objects[4 + index] = `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << /Font << /F1 ${fontObjNo!} 0 R >> >> /Contents ${contentObjNo} 0 R >>`
+  }
 
   const maxObj = nextObj - 1
   for (let index = 1; index <= maxObj; index++) {
